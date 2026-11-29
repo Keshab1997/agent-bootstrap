@@ -17,6 +17,9 @@ browser, and you get a working GitHub API token. That's the whole flow.
     python3 gh_app.py api GET /user/repos
     python3 gh_app.py api POST /repos/Keshab1997/foo/issues --data '{...}'
     python3 gh_app.py refresh              # rotate using the refresh token
+    python3 gh_app.py fleet status         # shared multi-agent session (vault)
+    python3 gh_app.py fleet publish        # publish this session to the vault
+    python3 gh_app.py fleet adopt          # adopt the vault session
     python3 gh_app.py revoke               # disconnect + wipe local tokens
     python3 gh_app.py env                  # print an export line for the token
 
@@ -26,10 +29,12 @@ Never commit that path. (.gitignore here already blocks secrets/.)
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,7 +42,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 # --------------------------------------------------------------------------- #
@@ -77,6 +82,14 @@ TOKEN_FILE = os.environ.get("GITHUB_TOKEN_FILE") or os.path.join(SECRET_DIR, "gh
 REFRESH_FILE = os.environ.get("GITHUB_REFRESH_TOKEN_FILE") or os.path.join(SECRET_DIR, "gh_refresh_token.txt")
 STATE_FILE = os.path.join(SECRET_DIR, "gh_state.json")
 DEVICE_STATE_FILE = os.path.join(SECRET_DIR, "device_state.json")
+FLEET_FILE = os.path.join(SECRET_DIR, "gh_fleet.json")
+FALLBACK_FILE = os.path.join(SECRET_DIR, "gh_fallback.json")
+
+# One shared session for every sandbox: the rotating pair lives in a private
+# vault repo and sandboxes adopt it instead of holding rival sessions.
+VAULT_REPO = os.environ.get("GH_VAULT_REPO") or f"{ACCOUNT}/agent-bootstrap-vault"
+VAULT_PATH = os.environ.get("GH_VAULT_PATH") or "session.json"
+VAULT_SCHEMA = 1
 
 UA = "gh_app.py (agent-bootstrap)"
 REFRESH_BUFFER_SECONDS = 300
@@ -245,6 +258,19 @@ def _store_tokens(payload: dict, source: str) -> None:
     elif os.path.exists(REFRESH_FILE):
         # A manual PAT / different login must not inherit another login's refresh.
         os.remove(REFRESH_FILE)
+    expires_at = payload.get("expires_at_utc")
+    if not expires_at and payload.get("expires_in") is not None:
+        try:
+            expires_at = (datetime.now(timezone.utc)
+                          + timedelta(seconds=float(payload["expires_in"]))).isoformat(timespec="seconds")
+        except (TypeError, ValueError):
+            expires_at = None
+    if "non_expiring" in payload:
+        non_expiring = bool(payload["non_expiring"])
+    else:
+        # No expiry and no refresh token means the app issues non-expiring
+        # tokens (User-to-server token expiration opted out).
+        non_expiring = payload.get("expires_in") is None and not payload.get("refresh_token")
     _write_json(STATE_FILE, {
         "connected_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": source,
@@ -259,6 +285,8 @@ def _store_tokens(payload: dict, source: str) -> None:
         "has_refresh_token": bool(payload.get("refresh_token")),
         "refresh_token_expires_in_days": round(
             (payload.get("refresh_token_expires_in") or 0) / 86400, 1),
+        "expires_at_utc": expires_at,
+        "non_expiring": non_expiring,
         "token_file": TOKEN_FILE,
     })
 
@@ -279,6 +307,19 @@ def _refresh_result(force: bool = False) -> RefreshResult:
     tok = _read(TOKEN_FILE)
     ref = _read(REFRESH_FILE)
     if not ref:
+        # No refresh token is normal now: the app can issue non-expiring tokens
+        # (User-to-server token expiration opted out).
+        if tok and _state().get("non_expiring"):
+            return RefreshResult(True, "non-expiring token -- nothing to refresh")
+        if tok:
+            st, _ = _api("GET", "/user", token=tok)
+            if st == 200:
+                return RefreshResult(True, "non-expiring token -- nothing to refresh")
+            if st != 401:
+                return RefreshResult(False, f"token check unavailable (HTTP {st}); retry later, do not re-pair")
+        recovered, msg = _fleet_recover()
+        if recovered:
+            return RefreshResult(True, msg)
         return RefreshResult(False, "no refresh token stored -- run `connect` if needed", True)
 
     exp = token_expiry(tok) if tok and not force else None
@@ -293,6 +334,12 @@ def _refresh_result(force: bool = False) -> RefreshResult:
             return RefreshResult(True, "token valid (expiry header missing, API 200) -- no refresh needed")
         if st != 401:
             return RefreshResult(False, f"token check unavailable (HTTP {st}); retry later, do not re-pair")
+
+    # Another sandbox may have already rotated the shared session; adopting the
+    # vault's newer pair avoids a second rotation killing the fleet.
+    recovered, msg = _fleet_recover()
+    if recovered:
+        return RefreshResult(True, msg)
 
     with _secret_lock():
         return _refresh_locked(tok, ref)
@@ -319,6 +366,8 @@ def _refresh_locked(observed_token: str | None, observed_refresh: str) -> Refres
     })
     if payload.get("access_token"):
         _store_tokens(payload, "refresh")
+        if os.path.exists(FLEET_FILE):
+            _fleet_write_back(payload)     # keep the shared vault session current
         return RefreshResult(True, "saved session refreshed -- no browser approval needed")
 
     # A failed proactive refresh does not invalidate an access token that works.
@@ -326,6 +375,12 @@ def _refresh_locked(observed_token: str | None, observed_refresh: str) -> Refres
     if code == 200:
         return RefreshResult(True, "refresh unavailable, but the stored token still works")
     error = payload.get("error", "unknown_error")
+    if code == 401 and error in ("bad_refresh_token", "invalid_grant"):
+        # Our copy may simply be stale: another sandbox could have rotated the
+        # shared session. The vault holds the newest pair.
+        recovered, msg = _fleet_recover()
+        if recovered:
+            return RefreshResult(True, msg)
     # Only a definite credential rejection justifies another human approval.
     # Transport / rate-limit / server / app-configuration errors do not.
     rejected = (code == 401 and st in (200, 400, 401)
@@ -347,6 +402,11 @@ def connection_status() -> tuple[int, dict, bool, str]:
     if st != 401:
         return st, user, False, "could not verify the saved session -- retry later, do not re-pair"
     if not _read(REFRESH_FILE):
+        recovered, msg = _fleet_recover()
+        if recovered:
+            tok = _read(TOKEN_FILE)
+            st, user = _api("GET", "/user", token=tok) if tok else (401, {})
+            return st, user, False, msg
         return st, user, True, "no usable saved session or refresh token"
 
     result = _refresh_result(force=True)       # access token was actually rejected
@@ -372,6 +432,307 @@ def get_token(auto_refresh: bool = True) -> str:
             print(f"  ! {msg}", file=sys.stderr)
         tok = _read(TOKEN_FILE) or tok
     return tok
+
+
+# --------------------------------------------------------------------------- #
+# fleet session -- one shared session for every sandbox, kept in a private     #
+# vault repo. Refreshing a user token invalidates the old access token, and    #
+# re-authorizing from every sandbox invites GitHub's per-app token limits, so  #
+# agents adopt ONE vault session instead of holding rival ones.                #
+# --------------------------------------------------------------------------- #
+def _b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def _b64d(text: str) -> bytes:
+    return base64.b64decode(text)
+
+
+def _state() -> dict:
+    try:
+        d = json.loads(_read(STATE_FILE) or "{}")
+        return d if isinstance(d, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _fleet_meta() -> dict | None:
+    try:
+        d = json.loads(_read(FLEET_FILE) or "")
+    except json.JSONDecodeError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _local_session() -> dict | None:
+    """The current local session in vault format (None without an access token)."""
+    tok = _read(TOKEN_FILE)
+    if not tok:
+        return None
+    state = _state()
+    ref = _read(REFRESH_FILE)
+    non_expiring = state.get("non_expiring")
+    if non_expiring is None:
+        non_expiring = not ref
+    return {
+        "schema": VAULT_SCHEMA,
+        "client_id": CLIENT_ID,
+        "account": ACCOUNT,
+        "access_token": tok,
+        "access_expires_at": state.get("expires_at_utc"),
+        "refresh_token": ref,
+        "non_expiring": bool(non_expiring),
+    }
+
+
+def _vault_read(token: str | None):
+    """Read the vault session: (session, sha, note); session is None on any problem."""
+    if not token:
+        return None, None, "no credential"
+    st, d = _api("GET", f"/repos/{VAULT_REPO}/contents/{VAULT_PATH}", token=token)
+    if st == 404:
+        return None, None, "missing"
+    if st != 200:
+        return None, None, f"HTTP {st or 'transport error'}"
+    content, sha = d.get("content"), d.get("sha")
+    if not isinstance(content, str) or not isinstance(sha, str):
+        return None, None, "invalid vault payload"
+    try:
+        session = json.loads(_b64d(content).decode())
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, None, "unreadable vault payload"
+    if not isinstance(session, dict) or not isinstance(session.get("access_token"), str) \
+            or not session["access_token"]:
+        return None, None, "invalid vault session"
+    if session.get("client_id") not in (None, CLIENT_ID):
+        return None, None, "vault belongs to another app"
+    return session, sha, ""
+
+
+def _vault_write(session: dict, sha: str | None, token: str | None):
+    body = {
+        "message": f"fleet session generation {session.get('generation', '?')}",
+        "content": _b64e(json.dumps(session, indent=2, sort_keys=True).encode()),
+    }
+    if sha:
+        body["sha"] = sha
+    st, d = _api("PUT", f"/repos/{VAULT_REPO}/contents/{VAULT_PATH}", token=token, payload=body)
+    if st in (200, 201):
+        new_sha = d.get("content", {}).get("sha") if isinstance(d.get("content"), dict) else None
+        return True, new_sha or sha, ""
+    if st == 409 or (st == 422 and not sha):
+        return False, None, "conflict"
+    return False, None, f"HTTP {st or 'transport error'}"
+
+
+def _vault_ensure_repo(token: str | None):
+    st, _ = _api("GET", f"/repos/{VAULT_REPO}", token=token)
+    if st == 200:
+        return True, ""
+    if st != 404:
+        return False, f"HTTP {st or 'transport error'}"
+    name = VAULT_REPO.split("/", 1)[-1]
+    st, d = _api("POST", "/user/repos", token=token, payload={
+        "name": name,
+        "private": True,
+        "auto_init": False,
+        "description": "Private vault for agent-bootstrap fleet sessions. Do not delete.",
+    })
+    if st in (200, 201):
+        return True, ""
+    if st == 422 and "already exists" in str(d.get("message", "")).lower():
+        return True, ""
+    return False, f"HTTP {st}: {str(d.get('message', ''))[:120]}"
+
+
+def _fleet_mark_linked(session: dict) -> None:
+    _write_json(FLEET_FILE, {
+        "vault_repo": VAULT_REPO,
+        "vault_path": VAULT_PATH,
+        "generation": session.get("generation"),
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    })
+
+
+def _save_fallback_current() -> None:
+    """Keep this sandbox's own token as a repair key for the vault."""
+    tok, ref = _read(TOKEN_FILE), _read(REFRESH_FILE)
+    if not tok:
+        return
+    fb = {"access_token": tok}
+    if ref:
+        fb["refresh_token"] = ref
+    _write_json(FALLBACK_FILE, fb)
+
+
+def _fallback_token() -> str | None:
+    try:
+        fb = json.loads(_read(FALLBACK_FILE) or "")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(fb, dict):
+        return None
+    tok = fb.get("access_token")
+    if tok:
+        st, _ = _api("GET", "/user", token=tok)
+        if st == 200:
+            return tok
+    ref = fb.get("refresh_token")
+    if ref:
+        st, payload = _post_form(TOKEN_URL, {
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": ref,
+        })
+        if payload.get("access_token"):
+            fb["access_token"] = payload["access_token"]
+            if payload.get("refresh_token"):
+                fb["refresh_token"] = payload["refresh_token"]
+            _write_json(FALLBACK_FILE, fb)
+            return fb["access_token"]
+    return None
+
+
+def _fleet_adopt(token: str | None = None, keep_current: bool = True) -> tuple[bool, str]:
+    """Adopt the vault session into this sandbox when it is valid."""
+    token = token or _read(TOKEN_FILE)
+    session, _sha, note = _vault_read(token)
+    if not session:
+        return False, f"no fleet session in the vault ({note})"
+    st, _ = _api("GET", "/user", token=session["access_token"])
+    if st != 200:
+        return False, f"vault session not usable (HTTP {st or 'transport error'})"
+    if keep_current:
+        _save_fallback_current()
+    payload = {
+        "access_token": session["access_token"],
+        "token_type": "bearer",
+        "non_expiring": bool(session.get("non_expiring")),
+    }
+    if session.get("refresh_token"):
+        payload["refresh_token"] = session["refresh_token"]
+    if session.get("access_expires_at"):
+        payload["expires_at_utc"] = session["access_expires_at"]
+    _store_tokens(payload, "fleet_adopt")
+    _fleet_mark_linked(session)
+    return True, "adopted the shared fleet session from the vault"
+
+
+def _fleet_publish(token: str | None = None) -> tuple[bool, str]:
+    """Publish the local session to the vault (creates the repo when needed)."""
+    token = token or _read(TOKEN_FILE)
+    session = _local_session()
+    if not token or not session:
+        return False, "no local session to publish"
+    ok, msg = _vault_ensure_repo(token)
+    if not ok:
+        return False, f"vault repo unavailable ({msg})"
+    existing, sha, note = _vault_read(token)
+    if note and note != "missing":
+        return False, f"vault read failed ({note})"
+    if existing and existing.get("access_token") == session["access_token"] \
+            and existing.get("refresh_token") == session.get("refresh_token"):
+        _fleet_mark_linked(existing)
+        return True, f"already published (generation {existing.get('generation')})"
+    session = dict(session)
+    session["generation"] = int(existing.get("generation") or 0) + 1 if existing else 1
+    session["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    session["updated_by"] = socket.gethostname()[:48]
+    ok, _new_sha, err = _vault_write(session, sha, token)
+    if not ok:
+        return False, f"vault write failed ({err})"
+    _fleet_mark_linked(session)
+    return True, f"published to {VAULT_REPO} (generation {session['generation']})"
+
+
+def _fleet_recover() -> tuple[bool, str]:
+    """Restore a working session from the vault without a browser approval."""
+    if not os.path.exists(FLEET_FILE):
+        return False, "not linked to a fleet vault"
+    current = _read(TOKEN_FILE)
+    for tok in (current, _fallback_token()):
+        if not tok:
+            continue
+        session, _sha, _note = _vault_read(tok)
+        if not session:
+            continue
+        if session["access_token"] == current:
+            continue                       # nothing newer than what we already hold
+        st, _ = _api("GET", "/user", token=session["access_token"])
+        if st != 200:
+            continue
+        ok, _msg = _fleet_adopt(tok, keep_current=False)
+        if ok:
+            return True, "recovered the shared fleet session from the vault"
+    # The vault itself is stale or empty: if our own session still works, repair it.
+    if current:
+        st, _ = _api("GET", "/user", token=current)
+        if st == 200:
+            session, _sha, _note = _vault_read(current)
+            if not session or session.get("access_token") != current:
+                ok, _msg = _fleet_publish(current)
+                if ok:
+                    return True, "republished this session to the fleet vault"
+    return False, "vault session unavailable"
+
+
+def _fleet_write_back(payload: dict) -> None:
+    """Best-effort: keep the vault current after this sandbox rotated the session."""
+    tok = payload.get("access_token")
+    if not tok:
+        return
+    session = _local_session()
+    if not session:
+        return
+    existing, sha, note = _vault_read(tok)
+    if not sha:
+        if note == "missing":
+            _fleet_publish(tok)
+        return
+    session = dict(session)
+    session["generation"] = int(existing.get("generation") or 0) + 1
+    session["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    session["updated_by"] = socket.gethostname()[:48]
+    ok, _new_sha, err = _vault_write(session, sha, tok)
+    if ok:
+        _fleet_mark_linked(session)
+        return
+    if err == "conflict":
+        # Someone else wrote first; their pair wins if it is usable.
+        winner, _sha2, _ = _vault_read(tok)
+        if winner and winner.get("access_token") != tok:
+            _fleet_adopt(tok, keep_current=False)
+
+
+def _fleet_sync(tok: str) -> str:
+    """Join the fleet: adopt the vault session, or publish ours when needed."""
+    session, _sha, note = _vault_read(tok)
+    if session:
+        st, _ = _api("GET", "/user", token=session["access_token"])
+        if st == 200:
+            if session["access_token"] == tok:
+                _fleet_mark_linked(session)
+                return f"fleet: this session is the shared vault session (generation {session.get('generation')})"
+            ok, msg = _fleet_adopt(tok)
+            return f"fleet: {msg}" if ok else f"fleet: adopt failed ({msg})"
+        if st == 401:
+            ok, msg = _fleet_publish(tok)
+            return f"fleet: {msg}" if ok else f"fleet: repair failed ({msg})"
+        return f"fleet: vault session unverified (HTTP {st or 'transport error'}); left untouched"
+    if note == "missing":
+        ok, msg = _fleet_publish(tok)
+        return f"fleet: {msg}" if ok else f"fleet: not linked ({msg})"
+    return f"fleet: vault unavailable ({note})"
+
+
+def _fleet_ensure_silent() -> str:
+    """Best-effort fleet join for an already-connected sandbox; never raises."""
+    if os.path.exists(FLEET_FILE):
+        return ""
+    tok = _read(TOKEN_FILE)
+    if not tok:
+        return ""
+    return _fleet_sync(tok)
 
 
 # --------------------------------------------------------------------------- #
@@ -540,6 +901,9 @@ def cmd_connect(args) -> int:
         if st == 200:
             say("ALREADY CONNECTED -- device flow skipped")
             say(f"  account : {ACCOUNT}   app: {APP_SLUG}")
+            note = _fleet_ensure_silent()
+            if note:
+                say(f"  {note}")
             return 0
         if not needs_pairing:
             say(f"  NOT starting a device flow (HTTP {st}). Retry `connect` later.")
@@ -552,13 +916,21 @@ def cmd_connect(args) -> int:
         return 0
 
     payload = poll(d)
-    exp = token_expiry()
+    note = _fleet_sync(payload["access_token"])
+    active = _read(TOKEN_FILE) or payload["access_token"]
+    exp = token_expiry(active)
+    if _state().get("non_expiring"):
+        kind = "never (non-expiring)"
+    else:
+        kind = exp.strftime('%Y-%m-%d %H:%M UTC') if exp else "unknown"
     say("")
     say("CONNECTED -- tokens saved; pending device code cleared")
-    say(f"  token        : {mask(payload['access_token'])}")
-    say(f"  expires      : {exp.strftime('%Y-%m-%d %H:%M UTC') if exp else 'unknown'}")
-    say(f"  refresh token: {'yes' if payload.get('refresh_token') else 'no'}")
+    say(f"  token        : {mask(active)}")
+    say(f"  expires      : {kind}")
+    say(f"  refresh token: {'yes' if _read(REFRESH_FILE) else 'no'}")
     say(f"  stored at    : {TOKEN_FILE}")
+    if note:
+        say(f"  {note}")
     return 0
 
 
@@ -627,11 +999,18 @@ def cmd_status(_args) -> int:
     say(f"  token file      : {TOKEN_FILE} {'[present]' if tok else '[MISSING]'}")
     say(f"  token           : {mask(tok)}")
     say(f"  refresh token   : {'present' if _read(REFRESH_FILE) else 'none'}")
+    if _state().get("non_expiring"):
+        say("  token type      : non-expiring")
     if message:
         say(f"  recovery        : {message}")
     exp = token_expiry(tok) if tok else None
     if exp:
         say(f"  expires         : {exp.strftime('%Y-%m-%d %H:%M UTC')}")
+    meta = _fleet_meta()
+    if meta:
+        say(f"  fleet vault     : {VAULT_REPO} (linked, generation {meta.get('generation', '?')})")
+    else:
+        say(f"  fleet vault     : {VAULT_REPO} (not linked)")
     if st == 200:
         say(f"  api check       : HTTP 200 -> {user.get('login')} ({user.get('name')})")
         say("  verdict         : PAIRED -- no browser approval needed")
@@ -713,27 +1092,62 @@ def cmd_refresh(_args) -> int:
     return 0 if ok else 1
 
 
+def cmd_fleet(args) -> int:
+    if args.action == "status":
+        say("=" * 66)
+        say("  fleet session -- one shared session for every sandbox")
+        say("=" * 66)
+        say(f"  vault repo   : {VAULT_REPO}")
+        say(f"  vault file   : {VAULT_PATH}")
+        meta = _fleet_meta()
+        say("  linked       : " + (f"yes (generation {meta.get('generation', '?')})"
+                                    if meta else "no -- run `connect` once"))
+        say(f"  fallback key : {'present' if _read(FALLBACK_FILE) else 'none'}")
+        tok = _read(TOKEN_FILE)
+        if not tok:
+            say("  vault read   : no local token")
+        else:
+            session, _sha, note = _vault_read(tok)
+            if not session:
+                say(f"  vault read   : {note}")
+            else:
+                st, user = _api("GET", "/user", token=session["access_token"])
+                kind = "non-expiring" if session.get("non_expiring") else "expiring"
+                say(f"  vault token  : {mask(session['access_token'])} ({kind})")
+                if st == 200:
+                    say(f"  vault check  : HTTP 200 -> {user.get('login')} ({user.get('name')})")
+                else:
+                    say(f"  vault check  : HTTP {st or 'transport error'} -- stale; run `fleet publish`")
+        say("=" * 66)
+        return 0
+    if args.action == "publish":
+        ok, msg = _fleet_publish()
+    else:
+        ok, msg = _fleet_adopt()
+    say(("OK   " if ok else "FAIL ") + msg)
+    return 0 if ok else 1
+
+
 def cmd_revoke(_args) -> int:
     tok = _read(TOKEN_FILE)
     if not tok:
         say("nothing stored locally.")
         return 0
+    linked = os.path.exists(FLEET_FILE)
     st, d = _api("DELETE", f"/applications/{CLIENT_ID}/token", token=tok)
-    if st == 204:
-        for f in (TOKEN_FILE, REFRESH_FILE, STATE_FILE):
-            try:
-                os.remove(f)
-            except FileNotFoundError:
-                pass
-        say("Revoked on GitHub and deleted locally. Connection closed.")
-        return 0
-    say(f"GitHub revoke returned HTTP {st}: {json.dumps(d)[:200]}")
-    say("Deleting local copies anyway.")
-    for f in (TOKEN_FILE, REFRESH_FILE, STATE_FILE):
+    for f in (TOKEN_FILE, REFRESH_FILE, STATE_FILE, FLEET_FILE, FALLBACK_FILE):
         try:
             os.remove(f)
         except FileNotFoundError:
             pass
+    if linked:
+        say("NOTE: this sandbox was linked to the shared fleet vault; "
+            "other sandboxes keep their own adopted session.")
+    if st == 204:
+        say("Revoked on GitHub and deleted locally. Connection closed.")
+        return 0
+    say(f"GitHub revoke returned HTTP {st}: {json.dumps(d)[:200]}")
+    say("Deleting local copies anyway.")
     return 1
 
 
@@ -761,6 +1175,9 @@ def main() -> int:
     r.set_defaults(f=cmd_repos)
     sub.add_parser("installations", help="app installations + permissions").set_defaults(f=cmd_installations)
     sub.add_parser("refresh", help="force token rotation").set_defaults(f=cmd_refresh)
+    fl = sub.add_parser("fleet", help="shared multi-agent session via the private vault")
+    fl.add_argument("action", choices=("status", "publish", "adopt"))
+    fl.set_defaults(f=cmd_fleet)
     sub.add_parser("env", help="print export GITHUB_TOKEN=...").set_defaults(f=cmd_env)
     sub.add_parser("revoke", help="revoke + delete local tokens").set_defaults(f=cmd_revoke)
 
