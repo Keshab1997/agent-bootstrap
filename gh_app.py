@@ -742,8 +742,24 @@ def _fleet_ensure_silent() -> str:
 # --------------------------------------------------------------------------- #
 # device flow
 # --------------------------------------------------------------------------- #
+def _scope_param(scope: str) -> str | None:
+    """GitHub Apps accept no scopes except offline_access; omit the field for them.
+
+    Sending the OAuth-app default ('read:user repo') to a GitHub App device flow
+    is meaningless, and only 'offline_access' may force expiring tokens — so for
+    GitHub App client ids (Iv...) the field is sent only for offline_access.
+    """
+    if CLIENT_ID.startswith("Iv") and scope != "offline_access":
+        return None
+    return scope or None
+
+
 def start_device_flow(scope: str = DEFAULT_SCOPE) -> dict:
-    st, d = _post_form(DEVICE_URL, {"client_id": CLIENT_ID, "scope": scope})
+    data = {"client_id": CLIENT_ID}
+    scope_param = _scope_param(scope)
+    if scope_param:
+        data["scope"] = scope_param
+    st, d = _post_form(DEVICE_URL, data)
     if not d.get("device_code") or not d.get("user_code"):
         raise SystemExit(
             f"ERROR: could not get a device code (HTTP {st}, {d.get('error', 'unknown_error')}).\n"

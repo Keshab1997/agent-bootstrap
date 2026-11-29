@@ -83,7 +83,9 @@ class AuthTests(unittest.TestCase):
         paths = dict(SECRET_DIR=directory, TOKEN_FILE=os.path.join(directory, "access.txt"),
                      REFRESH_FILE=os.path.join(directory, "refresh.txt"),
                      STATE_FILE=os.path.join(directory, "state.json"),
-                     DEVICE_STATE_FILE=os.path.join(directory, "device_state.json"))
+                     DEVICE_STATE_FILE=os.path.join(directory, "device_state.json"),
+                     FLEET_FILE=os.path.join(directory, "fleet.json"),
+                     FALLBACK_FILE=os.path.join(directory, "fallback.json"))
         self.patch(mock.patch.multiple(gh, **paths))
         self.output = io.StringIO()
         self.patch(contextlib.redirect_stdout(self.output))
@@ -313,6 +315,13 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(state["issued_at"], self.now)
         self.assertEqual(state["client_id"], gh.CLIENT_ID)
         self.assertEqual(os.stat(gh.DEVICE_STATE_FILE).st_mode & 0o777, 0o600)
+
+    def test_github_app_device_flow_omits_oauth_scopes(self):
+        self.assertEqual(gh._scope_param("read:user repo"), None)
+        self.assertEqual(gh._scope_param(""), None)
+        self.assertEqual(gh._scope_param("offline_access"), "offline_access")
+        with mock.patch.object(gh, "CLIENT_ID", "abcdef1234567890abcd"):
+            self.assertEqual(gh._scope_param("read:user repo"), "read:user repo")
 
     def test_interrupt_after_printing_keeps_same_code(self):
         with mock.patch.object(gh, "poll", side_effect=KeyboardInterrupt):
