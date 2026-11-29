@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import contextlib
 import importlib.util
 import io
@@ -536,6 +537,211 @@ class AuthTests(unittest.TestCase):
             self.assertNotIn(secret, output)
         state = json.loads(Path(gh.STATE_FILE).read_text())
         self.assertTrue(state["has_refresh_token"])
+
+
+class FleetTests(unittest.TestCase):
+    """One shared vault session; rotation by one sandbox never orphans another."""
+
+    FLEET_TOKEN = "fake-fleet-access-not-a-real-credential"
+    FLEET_REFRESH = "fake-fleet-refresh-not-a-real-credential"
+    OWN_TOKEN = "fake-own-access-not-a-real-credential"
+    DEAD_TOKEN = "fake-dead-access-not-a-real-credential"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix=".fleet-selftest-", dir=SRC.parent)
+        self.addCleanup(self.directory.cleanup)
+        d = self.directory.name
+        paths = dict(SECRET_DIR=d, TOKEN_FILE=os.path.join(d, "access.txt"),
+                     REFRESH_FILE=os.path.join(d, "refresh.txt"),
+                     STATE_FILE=os.path.join(d, "state.json"),
+                     DEVICE_STATE_FILE=os.path.join(d, "device_state.json"),
+                     FLEET_FILE=os.path.join(d, "fleet.json"),
+                     FALLBACK_FILE=os.path.join(d, "fallback.json"),
+                     VAULT_REPO="Keshab1997/test-vault")
+        self.patch(mock.patch.multiple(gh, **paths))
+        self.output = io.StringIO()
+        self.patch(contextlib.redirect_stdout(self.output))
+        self.patch(contextlib.redirect_stderr(self.output))
+        self.now = 2000.0
+        self.patch(mock.patch.object(gh.time, "time", side_effect=lambda: self.now))
+        self.patch(mock.patch.object(gh.time, "sleep", side_effect=self.sleep))
+        self.patch(mock.patch.object(gh.urllib.request, "urlopen",
+                                     side_effect=AssertionError("tests must not use the network")))
+        self.valid = {self.FLEET_TOKEN, self.OWN_TOKEN}
+        self.vault_session = None
+        self.vault_sha = None
+        self.writes = 0
+        self.repo_exists = False
+        self.created = []
+        self.user_status = None
+        self.expiry = self.patch(mock.patch.object(gh, "token_expiry", return_value=None))
+        self.post = self.patch(mock.patch.object(gh, "_post_form",
+                                                 side_effect=AssertionError("unexpected token request")))
+        self.start = self.patch(mock.patch.object(gh, "start_device_flow",
+                                                  side_effect=lambda *a, **k: dict(DEVICE)))
+        self.api = self.patch(mock.patch.object(gh, "_api", side_effect=self.router))
+
+    def patch(self, patcher):
+        value = patcher.__enter__()
+        self.addCleanup(patcher.__exit__, None, None, None)
+        return value
+
+    def sleep(self, seconds):
+        self.assertGreaterEqual(seconds, 0)
+        self.now += seconds
+
+    def router(self, method, path, token=None, payload=None):
+        if path == "/user":
+            if self.user_status is not None:
+                return self.user_status, {}
+            if token in self.valid:
+                return 200, {"login": "test-user", "name": "Test User"}
+            return 401, {"message": "Bad credentials"}
+        if path == f"/repos/{gh.VAULT_REPO}":
+            return (200, {}) if self.repo_exists else (404, {"message": "Not Found"})
+        if path == "/user/repos" and method == "POST":
+            self.repo_exists = True
+            self.created.append(payload)
+            return 201, {"full_name": gh.VAULT_REPO}
+        if path == f"/repos/{gh.VAULT_REPO}/contents/{gh.VAULT_PATH}":
+            if token not in self.valid:
+                return 401, {"message": "Bad credentials"}
+            if method == "GET":
+                if self.vault_session is None:
+                    return 404, {"message": "Not Found"}
+                content = base64.b64encode(json.dumps(self.vault_session).encode()).decode()
+                return 200, {"content": content, "sha": self.vault_sha}
+            if method == "PUT":
+                if self.vault_session is None and payload.get("sha"):
+                    return 409, {"message": "conflict"}
+                if self.vault_session is not None and payload.get("sha") != self.vault_sha:
+                    return 409, {"message": "conflict"}
+                self.writes += 1
+                self.vault_session = json.loads(base64.b64decode(payload["content"]).decode())
+                self.vault_sha = f"sha-{self.writes}"
+                return 200, {"content": {"sha": self.vault_sha}}
+        return 404, {"message": "unexpected path"}
+
+    def vault_with(self, access_token=None, refresh_token=None, non_expiring=True, generation=1):
+        self.repo_exists = True
+        self.vault_session = {"schema": 1, "client_id": gh.CLIENT_ID, "account": gh.ACCOUNT,
+                              "access_token": access_token or self.FLEET_TOKEN,
+                              "refresh_token": refresh_token,
+                              "non_expiring": non_expiring, "generation": generation}
+        self.vault_sha = "sha-0"
+
+    def linked(self):
+        gh._write_json(gh.FLEET_FILE, {"vault_repo": gh.VAULT_REPO, "generation": 1})
+
+    def own_session(self, refresh=True):
+        gh._write_secret(gh.TOKEN_FILE, self.OWN_TOKEN)
+        if refresh:
+            gh._write_secret(gh.REFRESH_FILE, OLD_REFRESH)
+
+    def respond(self, response):
+        self.post.side_effect = None
+        self.post.return_value = response
+
+    def test_connect_publishes_fleet_when_vault_missing(self):
+        self.valid.add(NEW_TOKEN)
+        self.respond((200, dict(PAYLOAD)))
+        self.assertEqual(gh.cmd_connect(args(show_only=False)), 0)
+        self.assertTrue(self.repo_exists)
+        self.assertEqual(self.vault_session["access_token"], NEW_TOKEN)
+        self.assertEqual(self.vault_session["generation"], 1)
+        self.assertTrue(os.path.exists(gh.FLEET_FILE))
+        self.assertIn("published", self.output.getvalue())
+
+    def test_connect_adopts_existing_fleet_session(self):
+        self.vault_with()
+        self.valid.add(NEW_TOKEN)
+        self.respond((200, dict(PAYLOAD)))
+        self.assertEqual(gh.cmd_connect(args(show_only=False)), 0)
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.FLEET_TOKEN)
+        fallback = json.loads(Path(gh.FALLBACK_FILE).read_text())
+        self.assertEqual(fallback["access_token"], NEW_TOKEN)
+        self.assertTrue(os.path.exists(gh.FLEET_FILE))
+        self.assertIn("adopted", self.output.getvalue())
+
+    def test_connect_repairs_dead_vault_session(self):
+        self.vault_with(access_token=self.DEAD_TOKEN)
+        self.valid.add(NEW_TOKEN)
+        self.respond((200, dict(PAYLOAD)))
+        self.assertEqual(gh.cmd_connect(args(show_only=False)), 0)
+        self.assertEqual(self.vault_session["access_token"], NEW_TOKEN)
+        self.assertEqual(gh._read(gh.TOKEN_FILE), NEW_TOKEN)
+
+    def test_nonexpiring_token_needs_no_refresh_or_pairing(self):
+        gh._write_secret(gh.TOKEN_FILE, self.OWN_TOKEN)
+        gh._write_json(gh.STATE_FILE, {"non_expiring": True})
+        self.assertTrue(gh.refresh()[0])
+        self.post.assert_not_called()
+        self.assertEqual(gh.cmd_connect(args()), 0)
+        self.assertIn("ALREADY CONNECTED", self.output.getvalue())
+        self.start.assert_not_called()
+
+    def test_status_recovers_fleet_via_fallback_key(self):
+        self.linked()
+        self.vault_with()
+        gh._write_secret(gh.TOKEN_FILE, self.DEAD_TOKEN)
+        gh._write_json(gh.FALLBACK_FILE, {"access_token": self.FLEET_TOKEN})
+        self.assertEqual(gh.cmd_status(None), 0)
+        self.assertIn("PAIRED", self.output.getvalue())
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.FLEET_TOKEN)
+
+    def test_rotation_keeps_the_vault_current(self):
+        self.linked()
+        self.own_session(refresh=True)
+        self.vault_with(access_token=self.OWN_TOKEN, refresh_token=OLD_REFRESH, non_expiring=False)
+        self.expiry.return_value = datetime.now(timezone.utc) + timedelta(seconds=30)
+        self.valid.add(NEW_TOKEN)
+        self.respond((200, dict(PAYLOAD)))
+        self.assertTrue(gh.refresh()[0])
+        self.assertEqual(gh._read(gh.REFRESH_FILE), NEW_REFRESH)
+        self.assertEqual(self.vault_session["access_token"], NEW_TOKEN)
+        self.assertEqual(self.vault_session["generation"], 2)
+
+    def test_stale_local_copy_adopts_vault_winner_without_rotating(self):
+        self.linked()
+        self.own_session(refresh=True)
+        self.vault_with()
+        self.expiry.return_value = datetime.now(timezone.utc) + timedelta(seconds=30)
+        self.assertTrue(gh.refresh()[0])
+        self.post.assert_not_called()
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.FLEET_TOKEN)
+
+    def test_valid_local_session_repairs_a_stale_vault(self):
+        self.linked()
+        self.own_session(refresh=True)
+        self.vault_with(access_token=self.DEAD_TOKEN)
+        result = gh._refresh_result(force=True)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.vault_session["access_token"], self.OWN_TOKEN)
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.OWN_TOKEN)
+
+    def test_unverified_vault_session_is_left_untouched(self):
+        self.linked()
+        self.own_session(refresh=False)
+        self.vault_with()
+        self.user_status = (503, {})
+        note = gh._fleet_sync(self.OWN_TOKEN)
+        self.assertIn("unverified", note)
+        self.assertEqual(self.vault_session["access_token"], self.FLEET_TOKEN)
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.OWN_TOKEN)
+
+    def test_dead_everything_asks_for_one_pairing(self):
+        self.linked()
+        self.vault_with(access_token=self.DEAD_TOKEN)
+        gh._write_secret(gh.TOKEN_FILE, self.DEAD_TOKEN)
+        self.assertEqual(gh.cmd_status(None), 1)
+        self.assertIn("NOT PAIRED", self.output.getvalue())
+
+    def test_fleet_publish_command_round_trip(self):
+        self.own_session(refresh=False)
+        self.assertEqual(gh.cmd_fleet(argparse.Namespace(action="publish")), 0)
+        self.assertEqual(self.vault_session["access_token"], self.OWN_TOKEN)
+        self.assertEqual(gh.cmd_fleet(argparse.Namespace(action="status")), 0)
+        self.assertIn("linked", self.output.getvalue())
 
 
 class PromptTests(unittest.TestCase):
