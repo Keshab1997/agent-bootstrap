@@ -20,10 +20,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Keshab1997/agent-bootstrap/m
 একদম ছোট করে বললেও চলে:
 
 ```text
-https://github.com/Keshab1997/agent-bootstrap clone করো
-/home/user/agent-bootstrap-এ। python3 gh_app.py connect চালিয়ে আগে saved
-session restore করো। ALREADY CONNECTED হলে কিছু চাইবে না; code দেখালেই শুধু
-আমাকে দেবে। turn শেষ হলে একই code-এ device_pair.py poll 60 দিয়ে resume করো।
+https://github.com/Keshab1997/agent-bootstrap clone করো /home/user/agent-bootstrap-এ।
+python3 gh_app.py connect — ALREADY CONNECTED হলে কিছু চাইবে না; code দেখালেই
+শুধু prominently আমাকে দেবে: "Open https://github.com/login/device and enter XXXX-XXXX"।
+approve হলেই connect নিজে থেকে shared fleet session-এ join করে ("fleet: adopted ...")।
+turn শেষ হলে একই code-এ python3 device_pair.py poll 60, তারপর connect একবার।
+verify: python3 gh_app.py fleet status → linked + non-expiring দেখতে হবে।
+secrets/ কখনো copy নয়; --force নয়; দ্বিতীয় session নয়।
 ```
 
 ## এখন কীভাবে কাজ করে
