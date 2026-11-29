@@ -566,6 +566,7 @@ class FleetTests(unittest.TestCase):
                      DEVICE_STATE_FILE=os.path.join(d, "device_state.json"),
                      FLEET_FILE=os.path.join(d, "fleet.json"),
                      FALLBACK_FILE=os.path.join(d, "fallback.json"),
+                     KEY_FILE=os.path.join(d, "app_private_key.pem"),
                      VAULT_REPO="Keshab1997/test-vault")
         self.patch(mock.patch.multiple(gh, **paths))
         self.output = io.StringIO()
@@ -761,6 +762,46 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.vault_session["access_token"], self.OWN_TOKEN)
         self.assertEqual(gh.cmd_fleet(argparse.Namespace(action="status")), 0)
         self.assertIn("linked", self.output.getvalue())
+
+    def test_revoked_user_token_recovers_via_cached_app_private_key(self):
+        # When another agent authorizes via Device Flow and GitHub revokes this
+        # sandbox's ghu_ token, the cached .pem key mints an installation token
+        # to read the updated vault session and adopt the new shared token.
+        fake_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALR...\n-----END RSA PRIVATE KEY-----"
+        inst_token = "ghs_fake_installation_token_for_vault_recovery"
+        self.linked()
+        self.vault_with(access_token=self.FLEET_TOKEN, generation=4)
+        self.valid.add(inst_token)
+        gh._write_secret(gh.TOKEN_FILE, self.DEAD_TOKEN)
+        gh._write_json(gh.FALLBACK_FILE, {"access_token": self.DEAD_TOKEN})
+        gh._write_secret(gh.KEY_FILE, fake_pem)
+        with mock.patch.object(gh, "_jwt", return_value="fake-jwt"), \
+             mock.patch.object(gh, "_mint_installation_token", return_value=(inst_token, "2026-11-29T19:45:00Z")):
+            self.assertEqual(gh.cmd_status(None), 0)
+        self.assertIn("PAIRED", self.output.getvalue())
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.FLEET_TOKEN)
+
+    def test_workspace_mirror_restores_wiped_secrets_and_pending_device_code(self):
+        ws_dir = tempfile.TemporaryDirectory(prefix=".ws-mirror-", dir=SRC.parent)
+        self.addCleanup(ws_dir.cleanup)
+        sec_dir = tempfile.TemporaryDirectory(prefix=".sec-default-", dir=SRC.parent)
+        self.addCleanup(sec_dir.cleanup)
+        tok_path = os.path.join(sec_dir.name, "gh_token.txt")
+        dev_path = os.path.join(sec_dir.name, "device_state.json")
+        with mock.patch.multiple(gh, _DEFAULT_SECRET_DIR=sec_dir.name,
+                                 SECRET_DIR=sec_dir.name,
+                                 WORKSPACE_SECRET_DIR=ws_dir.name,
+                                 TOKEN_FILE=tok_path,
+                                 DEVICE_STATE_FILE=dev_path):
+            gh._write_secret(tok_path, self.FLEET_TOKEN)
+            gh._write_json(dev_path, {"device_code": "dc-1", "user_code": "ABCD-1234",
+                                      "issued_at": 1900.0, "expires_in": 900, "interval": 5, "next_poll_at": 0})
+            os.remove(tok_path)
+            os.remove(dev_path)
+            self.assertEqual(gh._read(tok_path), self.FLEET_TOKEN)
+            self.assertTrue(os.path.exists(tok_path))
+            loaded = gh.load_device_state()
+            self.assertEqual(loaded["user_code"], "ABCD-1234")
 
 
 class PromptTests(unittest.TestCase):

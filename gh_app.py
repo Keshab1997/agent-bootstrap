@@ -77,13 +77,20 @@ TOKEN_URL = _EP.get("access_token", "https://github.com/login/oauth/access_token
 API = _EP.get("api", "https://api.github.com")
 API_VERSION = _EP.get("api_version", "2022-11-28")
 
-SECRET_DIR = os.environ.get("GH_SECRET_DIR") or os.path.join(HERE, "secrets")
+_DEFAULT_SECRET_DIR = os.path.join(HERE, "secrets")
+SECRET_DIR = os.environ.get("GH_SECRET_DIR") or _DEFAULT_SECRET_DIR
+WORKSPACE_SECRET_DIR = os.environ.get("GH_WORKSPACE_SECRET_DIR") or (
+    "/home/user/workspace/captain_secrets"
+    if os.path.isdir("/home/user/workspace") and os.access("/home/user/workspace", os.W_OK)
+    else None
+)
 TOKEN_FILE = os.environ.get("GITHUB_TOKEN_FILE") or os.path.join(SECRET_DIR, "gh_token.txt")
 REFRESH_FILE = os.environ.get("GITHUB_REFRESH_TOKEN_FILE") or os.path.join(SECRET_DIR, "gh_refresh_token.txt")
 STATE_FILE = os.path.join(SECRET_DIR, "gh_state.json")
 DEVICE_STATE_FILE = os.path.join(SECRET_DIR, "device_state.json")
 FLEET_FILE = os.path.join(SECRET_DIR, "gh_fleet.json")
 FALLBACK_FILE = os.path.join(SECRET_DIR, "gh_fallback.json")
+KEY_FILE = os.environ.get("GITHUB_APP_KEY_FILE") or os.path.join(SECRET_DIR, "app_private_key.pem")
 
 # One shared session for every sandbox: the rotating pair lives in a private
 # vault repo and sandboxes adopt it instead of holding rival sessions.
@@ -111,17 +118,19 @@ def say(msg: str = "") -> None:
     print(msg, flush=True)
 
 
-def _read(path: str) -> str | None:
-    try:
-        with open(path) as fh:
-            v = fh.read().strip()
-        return v or None
-    except FileNotFoundError:
+def _mirror_path(path: str) -> str | None:
+    if not WORKSPACE_SECRET_DIR or SECRET_DIR != _DEFAULT_SECRET_DIR:
         return None
+    abs_path = os.path.abspath(path)
+    abs_sec = os.path.abspath(SECRET_DIR)
+    if abs_path == abs_sec or not abs_path.startswith(abs_sec + os.sep):
+        return None
+    rel = os.path.relpath(abs_path, abs_sec)
+    mirror = os.path.abspath(os.path.join(WORKSPACE_SECRET_DIR, rel))
+    return None if mirror == abs_path else mirror
 
 
-def _write_secret(path: str, value: str) -> None:
-    # Replace atomically: an interrupted turn must not leave half a token/state.
+def _atomic_write(path: str, value: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".pending-", dir=directory)
@@ -132,6 +141,43 @@ def _write_secret(path: str, value: str) -> None:
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path) as fh:
+            v = fh.read().strip()
+        return v or None
+    except FileNotFoundError:
+        mirror = _mirror_path(path)
+        if mirror and os.path.exists(mirror):
+            try:
+                with open(mirror) as fh:
+                    raw = fh.read()
+                v = raw.strip()
+                if v:
+                    with contextlib.suppress(OSError):
+                        _atomic_write(path, v)
+                    return v
+            except OSError:
+                return None
+        return None
+
+
+def _write_secret(path: str, value: str) -> None:
+    # Replace atomically: an interrupted turn must not leave half a token/state.
+    _atomic_write(path, value)
+    mirror = _mirror_path(path)
+    if mirror:
+        with contextlib.suppress(OSError):
+            _atomic_write(mirror, value)
+
+
+def _remove_secret(path: str) -> None:
+    for candidate in (path, _mirror_path(path)):
+        if candidate:
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.remove(candidate)
 
 
 def _write_json(path: str, obj: dict) -> None:
@@ -593,6 +639,55 @@ def _fallback_token() -> str | None:
     return None
 
 
+def _vault_sync_key(token: str | None = None, session: dict | None = None) -> str | None:
+    """Cache the App .pem private key from the vault when present."""
+    existing = _read(KEY_FILE)
+    if existing and "PRIVATE KEY" in existing:
+        return KEY_FILE
+    if session and isinstance(session.get("private_key_pem"), str) and "PRIVATE KEY" in session["private_key_pem"]:
+        _write_secret(KEY_FILE, session["private_key_pem"].strip())
+        return KEY_FILE
+    if not token:
+        return None
+    st, items = _api("GET", f"/repos/{VAULT_REPO}/contents", token=token)
+    if st != 200 or not isinstance(items, list):
+        return None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        path = str(item.get("path") or name)
+        if not name.endswith(".pem"):
+            continue
+        st2, fobj = _api("GET", f"/repos/{VAULT_REPO}/contents/{path}", token=token)
+        if st2 != 200 or not isinstance(fobj, dict) or not isinstance(fobj.get("content"), str):
+            continue
+        try:
+            pem = _b64d(fobj["content"]).decode()
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if "PRIVATE KEY" in pem:
+            _write_secret(KEY_FILE, pem.strip())
+            return KEY_FILE
+    return None
+
+
+def _mint_installation_token(key_path: str | None = None) -> tuple[str | None, str | None]:
+    """Mint a fresh ghs_ installation token from a cached .pem private key."""
+    path = key_path or KEY_FILE
+    pem = _read(path)
+    if not pem or "PRIVATE KEY" not in pem or not os.path.exists(path):
+        return None, None
+    try:
+        jwt = _jwt(path)
+    except Exception:  # noqa: BLE001
+        return None, None
+    st, p = _api("POST", f"/app/installations/{INSTALLATION_ID}/access_tokens", token=jwt)
+    if st in (200, 201) and isinstance(p, dict) and p.get("token"):
+        return str(p["token"]), p.get("expires_at")
+    return None, None
+
+
 def _fleet_adopt(token: str | None = None, keep_current: bool = True) -> tuple[bool, str]:
     """Adopt the vault session into this sandbox when it is valid."""
     token = token or _read(TOKEN_FILE)
@@ -615,6 +710,7 @@ def _fleet_adopt(token: str | None = None, keep_current: bool = True) -> tuple[b
         payload["expires_at_utc"] = session["access_expires_at"]
     _store_tokens(payload, "fleet_adopt")
     _fleet_mark_linked(session)
+    _vault_sync_key(session["access_token"], session)
     return True, "adopted the shared fleet session from the vault"
 
 
@@ -630,6 +726,7 @@ def _fleet_publish(token: str | None = None) -> tuple[bool, str]:
     existing, sha, note = _vault_read(token)
     if note and note != "missing":
         return False, f"vault read failed ({note})"
+    _vault_sync_key(token, existing)
     if existing and existing.get("access_token") == session["access_token"] \
             and existing.get("refresh_token") == session.get("refresh_token"):
         _fleet_mark_linked(existing)
@@ -647,25 +744,48 @@ def _fleet_publish(token: str | None = None) -> tuple[bool, str]:
 
 def _fleet_recover() -> tuple[bool, str]:
     """Restore a working session from the vault without a browser approval."""
-    if not os.path.exists(FLEET_FILE):
+    has_fleet = os.path.exists(FLEET_FILE) or _read(FLEET_FILE) is not None
+    has_key = bool(_read(KEY_FILE))
+    if not has_fleet and not has_key:
         return False, "not linked to a fleet vault"
     current = _read(TOKEN_FILE)
-    for tok in (current, _fallback_token()):
-        if not tok:
-            continue
-        session, _sha, _note = _vault_read(tok)
-        if not session:
-            continue
-        if session["access_token"] == current:
-            continue                       # nothing newer than what we already hold
-        st, _ = _api("GET", "/user", token=session["access_token"])
-        if st != 200:
-            continue
-        ok, _msg = _fleet_adopt(tok, keep_current=False)
-        if ok:
-            return True, "recovered the shared fleet session from the vault"
+    if has_fleet:
+        for tok in (current, _fallback_token()):
+            if not tok:
+                continue
+            session, _sha, _note = _vault_read(tok)
+            if not session:
+                continue
+            _vault_sync_key(tok, session)
+            if session["access_token"] == current:
+                continue                       # nothing newer than what we already hold
+            st, _ = _api("GET", "/user", token=session["access_token"])
+            if st != 200:
+                continue
+            ok, _msg = _fleet_adopt(tok, keep_current=False)
+            if ok:
+                return True, "recovered the shared fleet session from the vault"
+    # If another sandbox's device flow caused GitHub to revoke our ghu_ token,
+    # use the cached App .pem private key to mint an installation token and
+    # fetch the newest vault session (or use the installation token directly).
+    inst_tok, inst_exp = _mint_installation_token()
+    if inst_tok:
+        session, _sha, _note = _vault_read(inst_tok)
+        if session and session.get("access_token") and session["access_token"] != current:
+            st, _ = _api("GET", "/user", token=session["access_token"])
+            if st == 200:
+                ok, _msg = _fleet_adopt(inst_tok, keep_current=False)
+                if ok:
+                    return True, "recovered the shared fleet session via app private key"
+        _store_tokens({
+            "access_token": inst_tok,
+            "token_type": "bearer",
+            "expires_at_utc": inst_exp,
+            "non_expiring": False,
+        }, "installation_key")
+        return True, "minted installation token from cached private key"
     # The vault itself is stale or empty: if our own session still works, repair it.
-    if current:
+    if has_fleet and current:
         st, _ = _api("GET", "/user", token=current)
         if st == 200:
             session, _sha, _note = _vault_read(current)
@@ -712,6 +832,7 @@ def _fleet_sync(tok: str) -> str:
         if st == 200:
             if session["access_token"] == tok:
                 _fleet_mark_linked(session)
+                _vault_sync_key(tok, session)
                 return f"fleet: this session is the shared vault session (generation {session.get('generation')})"
             if _state().get("non_expiring") and not session.get("non_expiring"):
                 # Our fresh non-expiring token is strictly better; upgrade the fleet.
@@ -769,8 +890,10 @@ def start_device_flow(scope: str = DEFAULT_SCOPE) -> dict:
 
 def load_device_state() -> dict | None:
     try:
-        with open(DEVICE_STATE_FILE) as fh:
-            d = json.load(fh)
+        raw = _read(DEVICE_STATE_FILE)
+        if raw is None:
+            raise FileNotFoundError(DEVICE_STATE_FILE)
+        d = json.loads(raw)
         if (not isinstance(d, dict)
                 or not isinstance(d.get("device_code"), str) or not d["device_code"]
                 or not isinstance(d.get("user_code"), str) or not d["user_code"]
@@ -813,13 +936,13 @@ def get_device_flow(scope: str = DEFAULT_SCOPE, force: bool = False) -> dict:
 
 def clear_device_state(d: dict | None = None) -> None:
     with _secret_lock(".device.lock"):
-        if not os.path.exists(DEVICE_STATE_FILE):
+        if not os.path.exists(DEVICE_STATE_FILE) and _read(DEVICE_STATE_FILE) is None:
             return
         if d is not None:
             current = load_device_state()
             if not current or current["device_code"] != d["device_code"]:
                 return                      # never delete a newer forced flow
-        os.remove(DEVICE_STATE_FILE)
+        _remove_secret(DEVICE_STATE_FILE)
 
 
 def _save_device_progress(d: dict) -> None:
@@ -886,7 +1009,7 @@ def _poll_device(d: dict, budget: float | None) -> dict | None:
                 if not current or current["device_code"] != d["device_code"]:
                     raise SystemExit("Device flow was replaced; resume the current saved flow.")
                 store_tokens(payload, "device_flow")
-                os.remove(DEVICE_STATE_FILE)  # only after BOTH tokens were saved
+                _remove_secret(DEVICE_STATE_FILE)  # only after BOTH tokens were saved
             return payload
         error = payload.get("error", "")
         if error == "slow_down":

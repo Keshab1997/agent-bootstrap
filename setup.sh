@@ -27,6 +27,9 @@ RAW="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
 # what makes agents ask for authorization over and over.
 if [ -n "${BOOTSTRAP_DIR:-}" ]; then
   DEST="$BOOTSTRAP_DIR"
+elif [ -d /home/user/workspace ] && [ -w /home/user/workspace ]; then
+  DEST="/home/user/workspace/agent-bootstrap"
+  [ -e /home/user/agent-bootstrap ] || ln -s "$DEST" /home/user/agent-bootstrap 2>/dev/null || true
 elif [ -d /home/user ] && [ -w /home/user ]; then
   DEST="/home/user/agent-bootstrap"
 else

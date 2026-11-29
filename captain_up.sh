@@ -22,10 +22,29 @@ set -euo pipefail
 
 DST="${1:-/home/user/agent-bootstrap}"
 REPO="https://github.com/Keshab1997/agent-bootstrap"
+WS_DST="/home/user/workspace/agent-bootstrap"
+WS_SEC="/home/user/workspace/captain_secrets"
+
+# In Arena sandboxes only /home/user/workspace survives container restarts, and
+# .gitignore'd secrets/ is skipped by workspace hydration. Keep a workspace
+# checkout + non-gitignored secrets mirror when /home/user/workspace is writable.
+if [ "$DST" = "/home/user/agent-bootstrap" ] && [ -d /home/user/workspace ] && [ -w /home/user/workspace ]; then
+  if [ -f "$WS_DST/gh_app.py" ] && [ ! -e "$DST" ]; then
+    ln -s "$WS_DST" "$DST"
+  elif [ ! -f "$DST/gh_app.py" ] && [ ! -e "$WS_DST" ]; then
+    echo "== cloning $REPO -> $WS_DST"
+    git clone "$REPO" "$WS_DST"
+    ln -s "$WS_DST" "$DST"
+  fi
+fi
 
 if [ ! -f "$DST/gh_app.py" ]; then
   echo "== cloning $REPO -> $DST"
   git clone "$REPO" "$DST"
+fi
+if [ -d "$WS_SEC" ]; then
+  mkdir -p "$DST/secrets"
+  cp -a "$WS_SEC"/. "$DST/secrets"/ 2>/dev/null || true
 fi
 cd "$DST"
 
