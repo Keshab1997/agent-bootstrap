@@ -48,6 +48,10 @@ python3 "$DST/gh_app.py" connect   # reuse token -> refresh -> reuse pending cod
 
 - Never re-pair "to be safe", copy another agent's `secrets/`, or use `--force`
   just because the access token expired. `connect` tries the saved refresh first.
+- Multi-agent: `connect` joins the shared fleet session automatically (one
+  private vault; check `python3 "$DST/gh_app.py" fleet status`). Never copy
+  `secrets/` between sandboxes and never start a second session "to be safe" —
+  a rival session is exactly what kicks other agents offline.
 - The pending code is saved **before** it is printed. If polling is interrupted,
   resume the same code in a later turn (no `start` step needed):
 

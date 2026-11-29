@@ -109,6 +109,9 @@ Update আটকে গেলে local edit বা `secrets/` মুছবেন
 python3 gh_app.py connect              # reuse → refresh → resume → দরকার হলে pair
 python3 gh_app.py connect --show-only  # code সেভ/পুনর্ব্যবহার; poll না করে exit
 python3 gh_app.py status               # check/refresh; নতুন code কখনো নেবে না
+python3 gh_app.py fleet status         # শেয়ার করা multi-agent session (vault)
+python3 gh_app.py fleet publish        # নিজের session vault-এ publish
+python3 gh_app.py fleet adopt          # vault-এর session adopt
 python3 device_pair.py status          # pending code-এর বাকি সময়, offline
 python3 device_pair.py poll 60         # একই code resume
 python3 selftest.py                    # fake token দিয়ে offline regression tests
@@ -122,16 +125,49 @@ python3 captain/task_spec.py task.json # brief-এর scope ঠিক আছে 
 
 | জিনিস | আচরণ |
 |---|---|
-| Access token | সাধারণত ৮ ঘণ্টা; valid refresh থাকলে browser ছাড়াই নতুন token |
-| Refresh token | সাধারণত ১৮১ দিনের মেয়াদ; ব্যবহারে rotate হয়, নতুনটি সেভ হয় |
+| Access token (নতুন) | **non-expiring** — একবার approve করলে আর কখনো এক্সপায়ার করে না |
+| পুরোনো expiring session | ৮ ঘণ্টা; valid refresh থাকলে browser ছাড়াই নতুন token |
 | একই workspace-এর পরের turn | সেভ করা session/pending code reuse হয় |
-| একদম নতুন Captain workspace | পুরোনো credential নেই — প্রথম approval এখনও দরকার |
+| একদম নতুন sandbox | প্রথমবার একটা approval — তারপর vault থেকে shared session, আর কখনো নয় |
+| অন্য agent সেশন হারালে | vault + fallback key দিয়ে নিজে নিজেই recover; নতুন approval নয় |
 | একই repo-attached worker chat-এর পরের batch | সেই chat ও branch-ই আবার ব্যবহার হয়; Captain শুধু নতুন assignment message দেয় |
-| Revoked/expired refresh বা হারানো credential | আবার approval লাগতে পারে |
+| Revoked/expired সব credential | তখনই একবার approval লাগতে পারে |
 
 **শুধু public repo দিয়ে সব নতুন workspace-কে গোপনে write access দেওয়া নিরাপদ নয়।**
 তার জন্য আলাদা secure credential-delivery ব্যবস্থা লাগবে; এই repo তা বানায় না।
 কোনো token কোথাও গোপনে রেখে শর্টকাট নেওয়ার চেষ্টা করবেন না।
+
+## একাধিক agent — একবার কানেক্ট, কখনো ডিসকানেক্ট নয় (fleet vault)
+
+**আগের সমস্যা:** refresh token একবারই চলে — ব্যবহার করলেই আগের access token-টাও
+সাথে সাথে বাতিল হয়ে যায়। তাই দুই sandbox একই session শেয়ার/কপি করলে একজন
+রিফ্রেশ করলেই অন্যজন ডিসকানেক্ট হয়ে যেত। উপরন্তু টোকেন ডিফল্টে ৮ ঘণ্টায়
+এক্সপায়ার হতো, আর অনেক পুরোনো authorization জমে গেলে GitHub নিজেই কোনোটা
+চুপচাপ বাতিল করে দিত।
+
+**এখন কী হয়:**
+
+1. App settings → Optional Features → **User-to-server token expiration →
+   Opt-out** করা আছে (2026-11-29)। নতুন টোকেন আর **কখনো এক্সপায়ার করে না**;
+   refresh/rotation-এর ঝামেলাই নেই।
+2. সব agent একটাই শেয়ার করা session ব্যবহার করে, যেটা থাকে private vault repo-তে:
+   `Keshab1997/agent-bootstrap-vault` → `session.json`।
+   - `connect` নিজেই join করে — vault-এ session থাকলে adopt করে, খালি হলে নিজেরটা
+     publish করে, মরা session হলে নিজের দিয়ে সারায়।
+   - প্রতিটি sandbox নিজের device-flow টোকেনটা **fallback repair key** হিসেবে
+     রেখে দেয় — তাই কারো টোকেন নষ্ট হলেও vault থেকে browser approval ছাড়াই
+     ফিরে আসে।
+3. নতুন sandbox-এ শুধু **প্রথমবার** একটা approval লাগে (private vault পড়তে token
+   লাগে — এটা এড়ানোর উপায় নেই)। এরপর সেটা স্থায়ীভাবে কানেক্টেড; তার join অন্য
+   কারো ক্ষতি করে না।
+4. **`secrets/` কখনো দুই sandbox-এ কপি করবেন না** — একই rotating session-এর দুই
+   কপিই agent-দের পরস্পরকে কিক করানোর একমাত্র কারণ।
+
+```bash
+python3 gh_app.py fleet status         # শেয়ার করা session-এর অবস্থা
+python3 gh_app.py fleet publish        # নিজের session vault-এ publish
+python3 gh_app.py fleet adopt          # vault-এর session adopt
+```
 
 ## নিরাপত্তা ও Flutter
 

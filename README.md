@@ -82,6 +82,41 @@ No new PAT, private key, server or repository setting is needed for this update.
 
 ---
 
+## One shared session for every agent — the fleet vault
+
+Naive multi-agent setups break on GitHub's own rules: a refresh token is
+**single-use** (refreshing also kills the old access token, so two sandboxes
+sharing one session kick each other offline), user tokens expire every 8 hours
+by default, and constant re-authorization traffic invites GitHub's per-app
+token limits.
+
+This repo therefore keeps **one shared fleet session** in a private vault repo
+(`Keshab1997/agent-bootstrap-vault`, `session.json`), and every sandbox adopts
+it instead of holding a rival session:
+
+- `connect` joins the fleet automatically: it adopts the vault session when one
+  exists, publishes yours when the vault is empty, and repairs a dead vault
+  session with the fresh one.
+- `fleet status` shows the shared session, `fleet publish` re-publishes the
+  local session, `fleet adopt` re-reads it from the vault.
+- Every sandbox keeps its own device-flow token as a **fallback repair key**,
+  so a stale or revoked shared token is recovered from the vault without a
+  browser approval — never by starting a second rival session.
+- Recommended once, in the App settings (Developer settings → GitHub Apps →
+  `keshab-flutter-assistant` → Optional Features): turn **User-to-server token
+  expiration** off. New tokens then never expire, refresh rotation disappears,
+  and no agent can knock another offline. (GitHub recommends expiry for
+  security; the trade-off here is one long-lived credential inside a private
+  repo you can revoke at any time.)
+- A brand-new sandbox still needs **one** browser approval to read the private
+  vault — after that it is connected for good, and its join never disturbs the
+  running fleet.
+
+Never copy `secrets/` between sandboxes: two copies of one rotating session are
+exactly what makes agents kill each other.
+
+---
+
 ## Multiple agents — attached repos, pushed branches, Captain-run CI
 
 Start the Captain with [`CAPTAIN_START_PROMPT.md`](CAPTAIN_START_PROMPT.md) (or `captain_up.sh`)
@@ -155,6 +190,9 @@ python3 gh_app.py installations        # the App's granted permissions
 python3 gh_app.py api GET  /user/repos
 python3 gh_app.py api POST /repos/Keshab1997/keepit/issues \
         --data '{"title":"from an agent","body":"hello"}'
+python3 gh_app.py fleet status         # shared multi-agent session (vault)
+python3 gh_app.py fleet publish        # publish this session to the vault
+python3 gh_app.py fleet adopt          # adopt the vault session
 python3 gh_app.py env                  # export GITHUB_TOKEN=...
 python3 gh_app.py refresh              # force rotation
 python3 gh_app.py revoke               # disconnect + wipe local tokens
@@ -246,6 +284,7 @@ recover without another approval while its refresh token remains usable.
 | Re-running the starter requests a second code | A live pending code is reused, including its original expiry and retry interval |
 | GitHub / network / rate limit is temporarily failing | No new pairing; retry later (`UNCONFIRMED` is not logout) |
 | Two processes try to refresh the same workspace | The second verifies the winner under the lock instead of rotating it again |
+| Another agent was working and this sandbox lost its token | Recovered automatically: every sandbox adopts the shared fleet session from the vault (`fleet status`); no second session is started |
 | A new worker needs authorization | Its first write-access approval is expected; reuse that worker workspace for later batches |
 | An entirely new captain workspace asks for approval | Expected: no saved credentials are present; never copy another agent's refresh token |
 | Token or refresh was revoked, or refresh expired | One fresh device approval is necessary |
