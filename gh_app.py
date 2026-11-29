@@ -713,6 +713,10 @@ def _fleet_sync(tok: str) -> str:
             if session["access_token"] == tok:
                 _fleet_mark_linked(session)
                 return f"fleet: this session is the shared vault session (generation {session.get('generation')})"
+            if _state().get("non_expiring") and not session.get("non_expiring"):
+                # Our fresh non-expiring token is strictly better; upgrade the fleet.
+                ok, msg = _fleet_publish(tok)
+                return f"fleet: {msg}" if ok else f"fleet: adopt failed ({msg})"
             ok, msg = _fleet_adopt(tok)
             return f"fleet: {msg}" if ok else f"fleet: adopt failed ({msg})"
         if st == 401:

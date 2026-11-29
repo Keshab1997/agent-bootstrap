@@ -710,6 +710,16 @@ class FleetTests(unittest.TestCase):
         self.post.assert_not_called()
         self.assertEqual(gh._read(gh.TOKEN_FILE), self.FLEET_TOKEN)
 
+    def test_nonexpiring_session_upgrades_an_expiring_vault(self):
+        self.vault_with(non_expiring=False, refresh_token=self.FLEET_REFRESH)
+        self.own_session(refresh=False)
+        gh._write_json(gh.STATE_FILE, {"non_expiring": True})
+        note = gh._fleet_sync(self.OWN_TOKEN)
+        self.assertIn("published", note)
+        self.assertEqual(self.vault_session["access_token"], self.OWN_TOKEN)
+        self.assertTrue(self.vault_session["non_expiring"])
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.OWN_TOKEN)
+
     def test_valid_local_session_repairs_a_stale_vault(self):
         self.linked()
         self.own_session(refresh=True)
