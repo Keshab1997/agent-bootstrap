@@ -688,15 +688,19 @@ def _mint_installation_token(key_path: str | None = None) -> tuple[str | None, s
     return None, None
 
 
-def _fleet_adopt(token: str | None = None, keep_current: bool = True) -> tuple[bool, str]:
+def _fleet_adopt(token: str | None = None, keep_current: bool = True,
+                 verified_session: dict | None = None) -> tuple[bool, str]:
     """Adopt the vault session into this sandbox when it is valid."""
-    token = token or _read(TOKEN_FILE)
-    session, _sha, note = _vault_read(token)
-    if not session:
-        return False, f"no fleet session in the vault ({note})"
-    st, _ = _api("GET", "/user", token=session["access_token"])
-    if st != 200:
-        return False, f"vault session not usable (HTTP {st or 'transport error'})"
+    if verified_session is not None:
+        session = verified_session
+    else:
+        token = token or _read(TOKEN_FILE)
+        session, _sha, note = _vault_read(token)
+        if not session:
+            return False, f"no fleet session in the vault ({note})"
+        st, _ = _api("GET", "/user", token=session["access_token"])
+        if st != 200:
+            return False, f"vault session not usable (HTTP {st or 'transport error'})"
     if keep_current:
         _save_fallback_current()
     payload = {
@@ -762,7 +766,7 @@ def _fleet_recover() -> tuple[bool, str]:
             st, _ = _api("GET", "/user", token=session["access_token"])
             if st != 200:
                 continue
-            ok, _msg = _fleet_adopt(tok, keep_current=False)
+            ok, _msg = _fleet_adopt(tok, keep_current=False, verified_session=session)
             if ok:
                 return True, "recovered the shared fleet session from the vault"
     # If another sandbox's device flow caused GitHub to revoke our ghu_ token,
@@ -774,7 +778,7 @@ def _fleet_recover() -> tuple[bool, str]:
         if session and session.get("access_token") and session["access_token"] != current:
             st, _ = _api("GET", "/user", token=session["access_token"])
             if st == 200:
-                ok, _msg = _fleet_adopt(inst_tok, keep_current=False)
+                ok, _msg = _fleet_adopt(inst_tok, keep_current=False, verified_session=session)
                 if ok:
                     return True, "recovered the shared fleet session via app private key"
         _store_tokens({
@@ -838,7 +842,7 @@ def _fleet_sync(tok: str) -> str:
                 # Our fresh non-expiring token is strictly better; upgrade the fleet.
                 ok, msg = _fleet_publish(tok)
                 return f"fleet: {msg}" if ok else f"fleet: adopt failed ({msg})"
-            ok, msg = _fleet_adopt(tok)
+            ok, msg = _fleet_adopt(tok, verified_session=session)
             return f"fleet: {msg}" if ok else f"fleet: adopt failed ({msg})"
         if st == 401:
             ok, msg = _fleet_publish(tok)
@@ -852,7 +856,7 @@ def _fleet_sync(tok: str) -> str:
 
 def _fleet_ensure_silent() -> str:
     """Best-effort fleet join for an already-connected sandbox; never raises."""
-    if os.path.exists(FLEET_FILE):
+    if _read(FLEET_FILE):
         return ""
     tok = _read(TOKEN_FILE)
     if not tok:

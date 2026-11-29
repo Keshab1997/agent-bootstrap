@@ -49,9 +49,12 @@ def poll(budget: float | None = None) -> int:
     if payload is None:
         print("TIMEOUT for this turn -- same code saved, run poll again")
         return 5
+    note = gh_app._fleet_sync(payload["access_token"])
     print("APPROVED -- access and available refresh token stored")
-    print(f"  refresh token: {'yes' if payload.get('refresh_token') else 'no'}")
+    print(f"  refresh token: {'yes' if gh_app._read(gh_app.REFRESH_FILE) else 'no'}")
     print(f"  stored at    : {gh_app.TOKEN_FILE}")
+    if note:
+        print(f"  {note}")
     return 0
 
 

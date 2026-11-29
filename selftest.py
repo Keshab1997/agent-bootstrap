@@ -805,6 +805,107 @@ class FleetTests(unittest.TestCase):
             loaded = gh.load_device_state()
             self.assertEqual(loaded["user_code"], "ABCD-1234")
 
+    def test_device_pair_poll_auto_joins_fleet_in_one_shot(self):
+        self.vault_with(non_expiring=True, generation=5)
+        gh.cmd_connect(args(show_only=True))
+        self.post.side_effect = [(200, {"access_token": self.OWN_TOKEN, "token_type": "bearer"})]
+        self.assertEqual(dp.poll(60), 0)
+        self.assertEqual(gh._read(gh.TOKEN_FILE), self.FLEET_TOKEN)
+        self.assertIsNotNone(gh._fleet_meta())
+        self.assertIn("adopted the shared fleet session", self.output.getvalue())
+
+
+class FastGitTests(unittest.TestCase):
+    @unittest.skipUnless((SRC.parent / "fast.py").exists(), "fast.py missing")
+    def setUp(self):
+        self.fast_script = str(SRC.parent / "fast.py")
+        self.tmp = tempfile.TemporaryDirectory(prefix=".fast-selftest-", dir=SRC.parent)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bare = self.root / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(self.bare)], check=True, capture_output=True)
+        seed = self.root / "seed"
+        subprocess.run(["git", "clone", str(self.bare), str(seed)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+        (seed / "shared.txt").write_text("base\n")
+        subprocess.run(["git", "-C", str(seed), "add", "shared.txt"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-m", "chore: init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+
+    def run_fast(self, *cli_args):
+        return subprocess.run([sys.executable, self.fast_script, *cli_args],
+                              capture_output=True, text=True)
+
+    def test_repo_clone_and_dropped_git_config_recovery(self):
+        work = self.root / "work"
+        r = self.run_fast("repo", "fixture", "--dir", str(work), "--remote", str(self.bare))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("READY", r.stdout)
+
+        # Simulate Arena dropping .git/config while uncommitted edits exist
+        (work / "wip.txt").write_text("unsaved\n")
+        os.remove(work / ".git" / "config")
+        r2 = self.run_fast("repo", "fixture", "--dir", str(work), "--remote", str(self.bare))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual((work / "wip.txt").read_text(), "unsaved\n")
+        fm = subprocess.run(["git", "-C", str(work), "config", "core.fileMode"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(fm, "false")
+
+    def test_parallel_workers_push_race_auto_rebases_cleanly(self):
+        wa, wb = self.root / "worker_a", self.root / "worker_b"
+        for w in (wa, wb):
+            r = self.run_fast("repo", "fixture", "--dir", str(w), "--remote", str(self.bare))
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        (wa / "a.txt").write_text("from A\n")
+        (wb / "b.txt").write_text("from B\n")
+        ra = self.run_fast("push", str(wa), "-m", "feat(a): add a", "--", "a.txt")
+        self.assertEqual(ra.returncode, 0, ra.stderr)
+        self.assertIn("PUSHED", ra.stdout)
+
+        # Worker B is behind origin/main; fast.py push must rebase cleanly and push
+        rb = self.run_fast("push", str(wb), "-m", "feat(b): add b", "--", "b.txt")
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        self.assertIn("PUSHED", rb.stdout)
+
+        tree = subprocess.run(["git", "--git-dir", str(self.bare), "ls-tree", "--name-only", "main"],
+                              capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(sorted(tree), ["a.txt", "b.txt", "shared.txt"])
+
+    def test_real_conflict_aborts_cleanly_without_force_push(self):
+        wa, wb = self.root / "ca", self.root / "cb"
+        for w in (wa, wb):
+            self.assertEqual(self.run_fast("repo", "fixture", "--dir", str(w), "--remote", str(self.bare)).returncode, 0)
+        (wa / "shared.txt").write_text("worker A change\n")
+        (wb / "shared.txt").write_text("worker B change\n")
+        self.assertEqual(self.run_fast("push", str(wa), "-m", "fix: a", "--", "shared.txt").returncode, 0)
+        rb = self.run_fast("push", str(wb), "-m", "fix: b", "--", "shared.txt")
+        self.assertNotEqual(rb.returncode, 0)
+        self.assertIn("CONFLICT", rb.stderr)
+        self.assertFalse((wb / ".git" / "rebase-merge").exists())
+
+    def test_secret_guard_and_preflight_gate(self):
+        w = self.root / "sec"
+        self.assertEqual(self.run_fast("repo", "fixture", "--dir", str(w), "--remote", str(self.bare)).returncode, 0)
+        for bad in ("google-services.json", "android/upload.jks", ".env.local", "secrets/gh_token.txt"):
+            p = w / bad
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("nope\n")
+            res = self.run_fast("push", str(w), "-m", "oops", "--", bad)
+            self.assertNotEqual(res.returncode, 0, bad)
+            self.assertIn("secret", res.stderr.lower())
+
+        # Failing tool/preflight.py blocks commit/push
+        tool_dir = w / "tool"
+        tool_dir.mkdir(exist_ok=True)
+        (tool_dir / "preflight.py").write_text("import sys; sys.exit(1)\n")
+        (w / "ok.txt").write_text("hello\n")
+        res = self.run_fast("push", str(w), "-m", "feat: blocked by preflight", "--", "ok.txt")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("preflight.py failed", res.stderr)
+
 
 class CiDispatchTests(unittest.TestCase):
     @unittest.skipUnless((SRC.parent / "ci_dispatch.py").exists(), "ci_dispatch.py missing")
@@ -835,22 +936,24 @@ class PromptTests(unittest.TestCase):
     ALL_DOCS = ("README.md", "AGENT_PROMPT.md", "CAPTAIN_PROMPT.md", "WORKER_PROMPT.md")
 
     @unittest.skipUnless((SRC.parent / "CAPTAIN_PROMPT.md").exists(), "no local docs in standalone mode")
-    def test_prompts_use_device_flow_and_direct_main_push(self):
+    def test_prompts_use_device_flow_and_fast_helpers(self):
         for name in self.PROMPT_FILES:
             text = (SRC.parent / name).read_text()
-            self.assertIn("gh_app.py connect", text, name)
+            self.assertIn("gh_app.py connect --show-only", text, name)
             self.assertIn("device_pair.py poll 60", text, name)
             self.assertIn("captain_secrets", text, name)
+            self.assertIn("[ -x /var/tmp/flutter/bin/flutter ]", text, name)
+            self.assertIn("fast.py repo", text, name)
+            self.assertIn("fast.py push", text, name)
             self.assertIn("tool/preflight.py", text, name)
             self.assertIn("core.fileMode false", text, name)
 
         captain = (SRC.parent / "CAPTAIN_PROMPT.md").read_text()
         self.assertIn("ci_dispatch.py", captain)
-        self.assertIn("git pull --rebase origin main && git push origin main", captain)
+        self.assertIn("--last --logs", captain)
         self.assertIn("Captain ready — কাজ বলো।", captain)
 
         worker = (SRC.parent / "WORKER_PROMPT.md").read_text()
-        self.assertIn("git pull --rebase origin main && git push origin main", worker)
         self.assertIn("Never** dispatch CI", worker)
         self.assertIn("Worker ready — কাজ বলো।", worker)
 

@@ -12,9 +12,11 @@ Rules:
     python3 ci_dispatch.py owner/repo [--workflow NAME|ID|FILE]
         [--ref BRANCH] [--watch SECONDS] [--logs] [--tail N]
         [--input k=v]... [--dry-run]
+    python3 ci_dispatch.py owner/repo --last [--logs] [--watch SECONDS]
 
 --ref defaults to `main` (accepts any branch).
 --logs prints the tail of each failed job's log in the same call.
+--last inspects the latest run (no dispatch) and optionally watches / reads logs.
 
 Workflow resolution: --workflow (numeric id | exact name | filename), else a
 workflow whose name contains "flutter ci", else flutter-ci.yml, else the
@@ -28,31 +30,31 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BOOT = Path(__file__).resolve().parent
-GH = BOOT / "gh_app.py"
+if str(BOOT) not in sys.path:
+    sys.path.insert(0, str(BOOT))
+import gh_app  # noqa: E402
+
+_CACHED_TOKEN: str | None = None
 
 
-def api(method: str, path: str, payload: dict | None = None, timeout: int = 60):
-    cmd = [sys.executable, "-B", str(GH), "api", method, path, "--raw"]
-    if payload is not None:
-        cmd += ["--data", json.dumps(payload)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(BOOT))
-    body = (proc.stdout or "").strip()
-    data = None
-    if body:
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            data = {"_text": body[:400]}
-    if proc.returncode != 0:
-        detail = (proc.stderr or body).strip()[:400]
-        raise SystemExit(f"ERROR: {method} {path} -> HTTP >=400\n{detail}\n"
+def _token() -> str:
+    global _CACHED_TOKEN
+    if _CACHED_TOKEN is None:
+        _CACHED_TOKEN = gh_app.get_token()
+    return _CACHED_TOKEN
+
+
+def api(method: str, path: str, payload: dict | None = None):
+    st, data = gh_app._api(method, path, token=_token(), payload=payload)
+    if st == 0 or st >= 400:
+        detail = json.dumps(data)[:400] if isinstance(data, (dict, list)) else str(data)[:400]
+        raise SystemExit(f"ERROR: {method} {path} -> HTTP {st or 'transport'}\n{detail}\n"
                          "paired? run: python3 gh_app.py connect")
     return data
 
@@ -83,8 +85,8 @@ def resolve(repo: str, want: str | None) -> dict:
 def failed_log(repo: str, job_id: int, tail: int = 40, fetch=None) -> str:
     """Tail of a failed job's log, with the failing step first. Best-effort.
 
-    `fetch(path)` returns the raw text body for an API path (gh_app.py --raw);
-    it is injectable so this stays testable without network access.
+    `fetch(path)` returns the raw text body for an API path; injectable for
+    offline testing.
     """
     fetch = fetch or raw_text
     try:
@@ -104,12 +106,46 @@ def failed_log(repo: str, job_id: int, tail: int = 40, fetch=None) -> str:
 
 
 def raw_text(path: str) -> str:
-    proc = subprocess.run([sys.executable, "-B", str(GH), "api", "GET", path, "--raw"],
-                          capture_output=True, text=True, timeout=90, cwd=str(BOOT))
-    if proc.returncode != 0:
-        detail = (proc.stderr or "").strip()[:200]
-        raise RuntimeError(detail or "permission or redirect")
-    return proc.stdout
+    st, data = gh_app._api("GET", path, token=_token())
+    if st == 0 or st >= 400:
+        raise RuntimeError(f"HTTP {st}")
+    if isinstance(data, dict) and "_raw" in data:
+        return str(data["_raw"])
+    return json.dumps(data)
+
+
+def _report_completed(repo: str, run: dict, show_logs: bool, tail: int) -> int:
+    jobs = (api("GET", f"/repos/{repo}/actions/runs/{run['id']}/jobs") or {}).get("jobs", [])
+    failed = [j for j in jobs
+              if j.get("conclusion") not in (None, "success", "skipped", "neutral")]
+    for j in failed:
+        print(f"    FAILED job: {j.get('name')} -> {j.get('html_url')}", flush=True)
+        if show_logs:
+            print(failed_log(repo, j["id"], tail), flush=True)
+    if run.get("conclusion") == "success":
+        print("CI green.", flush=True)
+        return 0
+    print("CI red — read the failing job log before fixing.", flush=True)
+    return 1
+
+
+def _watch_run(repo: str, run_id: int, watch: int, show_logs: bool, tail: int, last_state: str = "") -> int:
+    deadline = time.time() + max(watch, 0)
+    run = None
+    last = last_state
+    while True:
+        run = api("GET", f"/repos/{repo}/actions/runs/{run_id}") or {}
+        state = f"{run.get('status')}{'/' + run['conclusion'] if run.get('conclusion') else ''}"
+        if state != last:
+            print(f"  run #{run.get('run_number')} {state}  {run.get('html_url')}", flush=True)
+            last = state
+        if run.get("status") == "completed":
+            return _report_completed(repo, run, show_logs, tail)
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            print(f"still running ({watch}s): {run.get('html_url')}", flush=True)
+            return 3
+        time.sleep(min(8, remaining))
 
 
 def main() -> int:
@@ -117,12 +153,13 @@ def main() -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("repo", help="owner/name, e.g. Keshab1997/docify")
     p.add_argument("--workflow", help="workflow id | exact name | filename (default: auto)")
-    p.add_argument("--ref", default="main",
-                   help="branch to run on (default: main)")
+    p.add_argument("--ref", default="main", help="branch to run on (default: main)")
+    p.add_argument("--last", action="store_true",
+                   help="inspect latest run without dispatching (combine with --logs or --watch)")
     p.add_argument("--watch", type=int, default=0, metavar="SECONDS",
                    help="poll until the run completes, up to SECONDS (0 = fire and forget)")
     p.add_argument("--logs", action="store_true",
-                   help="print the tail of each failed job's log (needs --watch)")
+                   help="print the tail of each failed job's log (with --watch or --last)")
     p.add_argument("--tail", type=int, default=40, metavar="LINES",
                    help="lines per failed job log with --logs (default 40)")
     p.add_argument("--input", action="append", default=[], metavar="K=V",
@@ -132,6 +169,29 @@ def main() -> int:
 
     if "/" not in args.repo:
         raise SystemExit("ERROR: repo must be owner/name")
+
+    if args.last:
+        wf_id = resolve(args.repo, args.workflow)["id"] if args.workflow else None
+        data = api("GET", f"/repos/{args.repo}/actions/runs?per_page=10") or {}
+        runs = data.get("workflow_runs") or []
+        if wf_id is not None:
+            runs = [r for r in runs if r.get("workflow_id") == wf_id]
+        if args.ref:
+            branch_runs = [r for r in runs if r.get("head_branch") == args.ref]
+            if branch_runs:
+                runs = branch_runs
+        if not runs:
+            raise SystemExit(f"ERROR: no workflow runs found for {args.repo}")
+        run = runs[0]
+        state = f"{run.get('status')}{'/' + run['conclusion'] if run.get('conclusion') else ''}"
+        print(f"  run #{run.get('run_number')} ({run.get('name')}) {state}  "
+              f"sha={str(run.get('head_sha', ''))[:7]}  {run.get('html_url')}", flush=True)
+        if run.get("status") == "completed":
+            return _report_completed(args.repo, run, args.logs, args.tail)
+        if args.watch > 0:
+            return _watch_run(args.repo, run["id"], args.watch, args.logs, args.tail, last_state=state)
+        return 3
+
     wf = resolve(args.repo, args.workflow)
     inputs = {}
     for kv in args.input:
@@ -152,45 +212,24 @@ def main() -> int:
 
     t0 = datetime.now(timezone.utc)
     api("POST", post_path, payload)
-    print(f"dispatched: {wf['name']} ({args.repo}) ref={args.ref} at {t0:%Y-%m-%dT%H:%M:%S}Z")
+    print(f"dispatched: {wf['name']} ({args.repo}) ref={args.ref} at {t0:%Y-%m-%dT%H:%M:%S}Z", flush=True)
     if args.watch <= 0:
-        print("no --watch: check later on the Actions page or with `python3 gh_app.py api GET /repos/"
-              f"{args.repo}/actions/runs?per_page=3`")
+        print(f"no --watch: check later with `python3 ci_dispatch.py {args.repo} --last --logs`", flush=True)
         return 0
 
     floor = (t0 - timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
     deadline = time.time() + args.watch
-    run = None
-    last = ""
+    delay = 5
     while time.time() < deadline:
-        time.sleep(15)
+        time.sleep(min(delay, max(0, deadline - time.time())))
+        delay = 8
         data = api("GET", f"/repos/{args.repo}/actions/runs?per_page=10") or {}
         for r in data.get("workflow_runs", []):
             if r.get("workflow_id") == wf["id"] and r.get("event") == "workflow_dispatch" \
                     and (r.get("created_at") or "") >= floor:
-                run = r
-                break
-        if run is None:
-            continue
-        state = f"{run['status']}{'/' + run['conclusion'] if run.get('conclusion') else ''}"
-        if state != last:
-            print(f"  run #{run.get('run_number')} {state}  {run.get('html_url')}")
-            last = state
-        if run["status"] == "completed":
-            jobs = (api("GET", f"/repos/{args.repo}/actions/runs/{run['id']}/jobs") or {}).get("jobs", [])
-            failed = [j for j in jobs
-                      if j.get("conclusion") not in (None, "success", "skipped", "neutral")]
-            for j in failed:
-                print(f"    FAILED job: {j.get('name')} -> {j.get('html_url')}")
-                if args.logs:
-                    print(failed_log(args.repo, j["id"], args.tail))
-            if run.get("conclusion") == "success":
-                print("CI green.")
-                return 0
-            print("CI red — read the failing job log before fixing.")
-            return 1
-    print(f"still running at --watch timeout ({args.watch}s): "
-          + (run.get("html_url") if run else "run not visible yet"))
+                left = max(0, int(deadline - time.time()))
+                return _watch_run(args.repo, r["id"], left, args.logs, args.tail)
+    print(f"still running at --watch timeout ({args.watch}s): run not visible yet", flush=True)
     return 3
 
 
