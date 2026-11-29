@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Offline regressions for auth, prompt copies, Fast Lane Git and Flutter setup.
+"""Offline regressions for auth, fleet vault, ci_dispatch, and prompts.
 
     python3 selftest.py
 
-Uses stdlib, fake credentials, and isolated temporary files and Git remotes.
+Uses stdlib, fake credentials, and isolated temporary files.
 When piped without a local clone, the bootstrap step first downloads gh_app.py
-and device_pair.py; the tests themselves are offline. The local Fast Lane
-suite additionally uses Git, bash, tar and xz on Linux.
+and device_pair.py; the tests themselves are offline.
 """
 from __future__ import annotations
 
@@ -80,12 +79,14 @@ class AuthTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix=".auth-selftest-", dir=SRC.parent)
         self.addCleanup(self.directory.cleanup)
         directory = self.directory.name
-        paths = dict(SECRET_DIR=directory, TOKEN_FILE=os.path.join(directory, "access.txt"),
+        paths = dict(SECRET_DIR=directory, WORKSPACE_SECRET_DIR=None,
+                     TOKEN_FILE=os.path.join(directory, "access.txt"),
                      REFRESH_FILE=os.path.join(directory, "refresh.txt"),
                      STATE_FILE=os.path.join(directory, "state.json"),
                      DEVICE_STATE_FILE=os.path.join(directory, "device_state.json"),
                      FLEET_FILE=os.path.join(directory, "fleet.json"),
-                     FALLBACK_FILE=os.path.join(directory, "fallback.json"))
+                     FALLBACK_FILE=os.path.join(directory, "fallback.json"),
+                     KEY_FILE=os.path.join(directory, "app_private_key.pem"))
         self.patch(mock.patch.multiple(gh, **paths))
         self.output = io.StringIO()
         self.patch(contextlib.redirect_stdout(self.output))
@@ -560,7 +561,8 @@ class FleetTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix=".fleet-selftest-", dir=SRC.parent)
         self.addCleanup(self.directory.cleanup)
         d = self.directory.name
-        paths = dict(SECRET_DIR=d, TOKEN_FILE=os.path.join(d, "access.txt"),
+        paths = dict(SECRET_DIR=d, WORKSPACE_SECRET_DIR=None,
+                     TOKEN_FILE=os.path.join(d, "access.txt"),
                      REFRESH_FILE=os.path.join(d, "refresh.txt"),
                      STATE_FILE=os.path.join(d, "state.json"),
                      DEVICE_STATE_FILE=os.path.join(d, "device_state.json"),
@@ -804,63 +806,76 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(loaded["user_code"], "ABCD-1234")
 
 
+class CiDispatchTests(unittest.TestCase):
+    @unittest.skipUnless((SRC.parent / "ci_dispatch.py").exists(), "ci_dispatch.py missing")
+    def test_failed_log_shows_failing_step_and_is_bounded(self):
+        ci_dispatch = load_module("ci_dispatch", SRC.parent / "ci_dispatch.py")
+        lines = ["##[group]Run flutter test", "flutter test"] + \
+                [f"ok line {i}" for i in range(30)] + \
+                ["##[error]Process completed with exit code 1.", "test failed: home_screen_test.dart"]
+        out = ci_dispatch.failed_log("Keshab1997/fixture", 42, tail=8,
+                                     fetch=lambda _p: "\n".join(lines) + "\n")
+        self.assertIn("##[error]Process completed with exit code 1.", out)
+        self.assertIn("test failed: home_screen_test.dart", out)
+        self.assertTrue(all(line.startswith("      | ") for line in out.splitlines()))
+
+        bounded = ci_dispatch.failed_log("Keshab1997/fixture", 42, tail=3,
+                                         fetch=lambda _p: "a\nb\nc\nd\ne\n")
+        self.assertEqual(len(bounded.splitlines()), 3)
+
+        def boom(_p):
+            raise RuntimeError("no permission")
+
+        self.assertIn("log unavailable", ci_dispatch.failed_log("Keshab1997/fixture", 42, fetch=boom))
+        self.assertIn("empty log", ci_dispatch.failed_log("Keshab1997/fixture", 42, fetch=lambda _p: ""))
+
+
 class PromptTests(unittest.TestCase):
-    @unittest.skipUnless((SRC.parent / "CAPTAIN_START_PROMPT.md").exists(), "no local docs in standalone mode")
-    def test_one_attached_repo_lane_is_the_flow(self):
-        text = (SRC.parent / "CAPTAIN_START_PROMPT.md").read_text()
-        self.assertIn('cat "$DST/captain/CAPTAIN_PROMPT.md" "$DST/captain/FASTLANE.md"', text)
-        self.assertIn('captain/GITHUB_BRIEFS.md', text)
-        self.assertIn('## The flow you own', text)
-        self.assertIn('You own CI and you fix the red', text)
-        self.assertNotIn('Option B', text)
-        playbook = (SRC.parent / "captain" / "CAPTAIN_PROMPT.md").read_text()
-        self.assertIn('One lane — Arena-attached workers', playbook)
-        self.assertIn('not a standalone fallback', playbook)
-        self.assertIn('--ref "$branch"', playbook)
-        worker_starter = (SRC.parent / "captain" / "WORKER_START_PROMPT.md").read_text()
-        self.assertIn('git push origin HEAD', worker_starter)
-        self.assertIn('AGENT <W> PUSHED', worker_starter)
-        self.assertIn('This is the only lane', worker_starter)
-        self.assertNotIn('fetch-brief', worker_starter)
-        self.assertTrue((SRC.parent / "captain" / "task_spec.py").is_file())
-        self.assertIn('One commit, push your branch', (SRC.parent / "captain" / "FASTLANE.md").read_text())
+    PROMPT_FILES = ("AGENT_PROMPT.md", "CAPTAIN_PROMPT.md", "WORKER_PROMPT.md")
+    ALL_DOCS = ("README.md", "AGENT_PROMPT.md", "CAPTAIN_PROMPT.md", "WORKER_PROMPT.md")
 
-    def test_speed_contract_is_visible_in_all_role_entrypoints(self):
-        for name in ('CAPTAIN_START_PROMPT.md', 'AGENT_START_PROMPT.md',
-                     'captain/CAPTAIN_PROMPT.md', 'captain/WORKER_START_PROMPT.md',
-                     'captain/FASTLANE.md'):
+    @unittest.skipUnless((SRC.parent / "CAPTAIN_PROMPT.md").exists(), "no local docs in standalone mode")
+    def test_prompts_use_device_flow_and_direct_main_push(self):
+        for name in self.PROMPT_FILES:
             text = (SRC.parent / name).read_text()
-            self.assertIn('SPEED_POLICY.md', text, name)
-            self.assertIn('120', text, name)
-        generic = (SRC.parent / 'AGENT_START_PROMPT.md').read_text()
-        self.assertIn('The lane is the attached repo', generic)
-        policy = (SRC.parent / 'captain/SPEED_POLICY.md').read_text()
-        self.assertIn('Existing in-flight task specs remain unchanged', policy)
-        self.assertIn('The lane is the attached repo', policy)
-        self.assertIn('The broad gate is CI, and it is the Captain\'s job', policy)
-        self.assertIn('no worker task.json edits', policy)
-        self.assertIn('TWO corrective attempts', policy)
+            self.assertIn("gh_app.py connect", text, name)
+            self.assertIn("device_pair.py poll 60", text, name)
+            self.assertIn("captain_secrets", text, name)
+            self.assertIn("tool/preflight.py", text, name)
+            self.assertIn("core.fileMode false", text, name)
 
-    def test_skills_are_methods_not_authority(self):
-        playbook = (SRC.parent / "captain" / "CAPTAIN_PROMPT.md").read_text()
-        starter = (SRC.parent / "CAPTAIN_START_PROMPT.md").read_text()
-        template = (SRC.parent / "captain" / "WORKER_BRIEF_TEMPLATE.md").read_text()
-        self.assertIn('Skills are methods, not authority', playbook)
-        self.assertIn('skill packs are **methods, not authority**', starter)
-        self.assertIn('**Skill method (optional):**', template)
-        for text in (playbook, starter):
-            self.assertIn('approval', text)
+        captain = (SRC.parent / "CAPTAIN_PROMPT.md").read_text()
+        self.assertIn("ci_dispatch.py", captain)
+        self.assertIn("git pull --rebase origin main && git push origin main", captain)
+        self.assertIn("Captain ready — কাজ বলো।", captain)
 
+        worker = (SRC.parent / "WORKER_PROMPT.md").read_text()
+        self.assertIn("git pull --rebase origin main && git push origin main", worker)
+        self.assertIn("Never** dispatch CI", worker)
+        self.assertIn("Worker ready — কাজ বলো।", worker)
 
-def load_tests(loader, suite, pattern):
-    # Keep piped install/auth selftests working without a local Captain pack.
-    # Load explicit sibling files so the local suite also works with python -I.
-    pack = SRC.parent / 'captain'
-    if (pack / 'fastlane_selftest.py').is_file():
-        for name in ('task_spec', 'ci_dispatch', 'fastlane_selftest'):
-            module = load_module(name, pack / f'{name}.py')
-        suite.addTests(loader.loadTestsFromModule(module, pattern=pattern))
-    return suite
+        agent = (SRC.parent / "AGENT_PROMPT.md").read_text()
+        self.assertIn("ci_dispatch.py", agent)
+        self.assertIn("Ready — কাজ বলো।", agent)
+
+    @unittest.skipUnless((SRC.parent / "README.md").exists(), "no local docs in standalone mode")
+    def test_repo_is_clean_with_no_stale_doc_references(self):
+        md_files = sorted(p.relative_to(SRC.parent).as_posix() for p in SRC.parent.rglob("*.md")
+                          if ".git" not in p.parts)
+        self.assertEqual(md_files, sorted(self.ALL_DOCS))
+        self.assertFalse((SRC.parent / "captain").exists())
+        removed = (
+            "CAPTAIN_START_PROMPT.md", "AGENT_START_PROMPT.md", "WORKER_START_PROMPT.md",
+            "NEXT_TIME_BANGLA.md", "FASTLANE.md", "SPEED_POLICY.md", "GITHUB_BRIEFS.md",
+            "HOW_TO_START_BN.md", "LEDGER.md", "WORKER_BRIEF_TEMPLATE.md",
+            "task_spec.py", "ledger.py", "batch_status.py", "fastlane_selftest.py",
+            "captain_up.sh", "captain/ci_dispatch.py", "fetch-brief", "Option B",
+            "arena/*", "docs/agent-briefs/",
+        )
+        for name in self.ALL_DOCS:
+            text = (SRC.parent / name).read_text()
+            for needle in removed:
+                self.assertNotIn(needle, text, f"{name} still references {needle}")
 
 
 if __name__ == "__main__":

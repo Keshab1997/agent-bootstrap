@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
 """Dispatch a repo's manual CI (workflow_dispatch) and optionally watch it.
 
-Keshab approved agent-side dispatch on 2026-11-20 (previously his button
-only). Default flow: the Captain dispatches ONE run on a worker's pushed branch
-to verify its checkpoint, reads a red run's failing log, and fixes small
-failures itself. Rules:
-  * dispatch only after the checkpoint report and the worker's cheap gate,
-  * never dispatch the same unchanged tree twice to fish for a pass,
-  * a red run is read (failing job/log) before any fix,
-  * workers still never dispatch CI — this tool is Captain/standalone-agent side.
+Used by the Captain (or a standalone agent) once a batch is pushed to `main`.
+Workers never dispatch CI.
 
-    python3 captain/ci_dispatch.py owner/repo [--workflow NAME|ID|FILE]
+Rules:
+  * dispatch only after local checks pass and commits are pushed,
+  * never dispatch the same unchanged tree twice to fish for a pass,
+  * on a red run, read the failing job log first before fixing.
+
+    python3 ci_dispatch.py owner/repo [--workflow NAME|ID|FILE]
         [--ref BRANCH] [--watch SECONDS] [--logs] [--tail N]
         [--input k=v]... [--dry-run]
 
---ref accepts any branch (default main): pass the worker's arena/* branch to
-verify that checkpoint before landing it.
---logs prints the tail of each failed job's log, so a failing step can be read
-in the same call instead of a second API round trip.
+--ref defaults to `main` (accepts any branch).
+--logs prints the tail of each failed job's log in the same call.
 
 Workflow resolution: --workflow (numeric id | exact name | filename), else a
 workflow whose name contains "flutter ci", else flutter-ci.yml, else the
@@ -25,7 +22,7 @@ repo's only workflow; otherwise candidates are listed (exit 2).
 
 Exit codes: 0 dispatched-and-success (or dispatched, no --watch) ·
 1 run failed/cancelled · 2 usage/resolution/auth · 3 still running at
---watch timeout. For long watches prefer start_process over a blocking call.
+--watch timeout. For long watches prefer a background process.
 """
 from __future__ import annotations
 
@@ -37,7 +34,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-BOOT = Path(__file__).resolve().parent.parent
+BOOT = Path(__file__).resolve().parent
 GH = BOOT / "gh_app.py"
 
 
@@ -121,7 +118,7 @@ def main() -> int:
     p.add_argument("repo", help="owner/name, e.g. Keshab1997/docify")
     p.add_argument("--workflow", help="workflow id | exact name | filename (default: auto)")
     p.add_argument("--ref", default="main",
-                   help="branch to run on: main or a worker's arena/*/agent/* checkpoint")
+                   help="branch to run on (default: main)")
     p.add_argument("--watch", type=int, default=0, metavar="SECONDS",
                    help="poll until the run completes, up to SECONDS (0 = fire and forget)")
     p.add_argument("--logs", action="store_true",
@@ -157,7 +154,8 @@ def main() -> int:
     api("POST", post_path, payload)
     print(f"dispatched: {wf['name']} ({args.repo}) ref={args.ref} at {t0:%Y-%m-%dT%H:%M:%S}Z")
     if args.watch <= 0:
-        print("no --watch: check later with `python3 captain/batch_status.py` or the Actions page")
+        print("no --watch: check later on the Actions page or with `python3 gh_app.py api GET /repos/"
+              f"{args.repo}/actions/runs?per_page=3`")
         return 0
 
     floor = (t0 - timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -1,8 +1,7 @@
 name: Bootstrap selftest
 
-# agent-bootstrap's own CI (Keshab-approved 2026-11-20): the auth tooling and
-# Captain tools must not rot silently. Offline only — selftest.py uses fake
-# credentials and local git fixtures; no secrets are referenced here.
+# Offline-only regression checks for agent-bootstrap tooling and prompts.
+# selftest.py uses fake credentials and local fixtures; no secrets are referenced.
 
 on:
   push:
@@ -10,10 +9,10 @@ on:
     paths:
       - 'gh_app.py'
       - 'device_pair.py'
+      - 'ci_dispatch.py'
       - 'selftest.py'
       - 'setup.sh'
-      - 'captain_up.sh'
-      - 'captain/**'
+      - '*.md'
       - '.github/workflows/selftest.yml'
   workflow_dispatch:
 
@@ -34,21 +33,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Tool smoke (compile, bash -n, ledger roundtrip, CLI help)
+      - name: Tool smoke (compile, bash -n, CLI help)
         run: |
           set -eu
-          python3 -m py_compile gh_app.py device_pair.py selftest.py captain/*.py
-          bash -n setup.sh captain_up.sh
-          python3 captain/ledger.py --file /tmp/L.json upsert \
-            --repo keshab1997/example --batch b1 --worker A --task t1 --status assigned
-          python3 captain/ledger.py --file /tmp/L.json checkpoint \
-            --repo keshab1997/example --batch b1 --worker A --task t1 \
-            --sha 0000000000000000000000000000000000000000 --status verified
-          python3 captain/ledger.py --file /tmp/L.json show
-          python3 captain/ledger.py --file /tmp/L.json show --json >/dev/null
-          python3 captain/batch_status.py --help >/dev/null
-          python3 captain/ci_dispatch.py --help >/dev/null
-          python3 captain/task_spec.py --help >/dev/null
+          python3 -m py_compile gh_app.py device_pair.py ci_dispatch.py selftest.py
+          bash -n setup.sh
+          python3 ci_dispatch.py --help >/dev/null
+          python3 gh_app.py --help >/dev/null
+          python3 device_pair.py --help >/dev/null
 
-      - name: Offline auth/Fast-Lane selftest
+      - name: Offline auth & prompt selftest
         run: python3 selftest.py
