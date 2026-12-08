@@ -61,6 +61,38 @@ He may give several screens of the same product; treat them as one system.
 - Want to preview how something looks before committing? Demo it in
   `smart_kits_lab/lab_app`.
 
+## Reference archives — write it down, don't just look at it
+
+When Keshab hands over a reference, the agent's job is not only to build —
+it is to **archive the knowledge** so any future agent, any future app,
+reproduces the same quality:
+
+1. Extract the full spec (tokens, type, shapes, screen-by-screen layout,
+   component patterns) as done in the worked example
+   [`design-references/MATH_BUDDY.md`](design-references/MATH_BUDDY.md).
+2. Save it as `design-references/<NAME>.md` in this repo — one file per
+   reference Keshab provides. Specs, not images.
+3. If he says "don't build yet", the archive IS the deliverable: spec +
+   locked asset prompts, ready for the day the real app is commissioned.
+
+## Character illustrations & visual assets (any app, any agent)
+
+Playful apps live or die by their mascot work. The repeatable pipeline:
+
+1. **Lock the character description** from the reference — one fixed phrase
+   per character (hair, glasses, outfit, body) plus one fixed style suffix
+   (`glossy 3D render, …, no text, no words, no letters`). See
+   `design-references/MATH_BUDDY.md` for the canonical example.
+2. **Generate every asset with `generate_image`** using that same locked
+   description in each prompt — only the scene/composition changes. This is
+   what keeps the mascot identical across splash, avatar and game screens.
+3. **Never put text in generated images** — logos and labels are Flutter
+   widgets; images are illustration only.
+4. **Commit assets to the app repo** (`assets/*.png`, pubspec `flutter:
+   assets:`) so the look travels with the code; wire with `Image.asset`.
+5. Show Keshab the generated assets in a screenshot checkpoint before the
+   screens are polished — taste calls are his.
+
 ## Adding a shared preset (only if Keshab asks to reuse a look)
 
 Same flow as the original four: he supplies a reference → Captain extracts
