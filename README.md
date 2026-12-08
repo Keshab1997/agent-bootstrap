@@ -24,6 +24,7 @@ and **Workers** working on `Keshab1997` repositories.
 | `AGENT_PROMPT.md` | Paste-ready prompt for a **single fast agent** |
 | `CAPTAIN_PROMPT.md` | Paste-ready prompt for the **Captain** (splits by file, pipelines workers, owns CI) |
 | `WORKER_PROMPT.md` | Paste-ready prompt for each **Worker** (Device Flow, owns assigned files, verifies, pushes `main`) |
+| `DESIGN_WORKFLOW.md` | Standing design agreement: per-app bespoke UI from Keshab's references, presets are opt-in |
 
 ---
 
